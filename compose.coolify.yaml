@@ -100,7 +100,7 @@ services:
   # never publish a port.
   # With UPDATER_TOKEN set, its API takes only requests that carry the token.
   updater:
-    image: ghcr.io/meldgrove/updater:0.2
+    image: ghcr.io/meldgrove/updater:${UPDATER_VERSION:-0.2}
     pull_policy: always
     restart: unless-stopped
     environment:
