@@ -12,9 +12,10 @@ x-db: &db
     retries: 45
 
 x-runtime: &runtime
-  OIDC_ISSUER: http://probe:8080
+  OIDC_ISSUER: https://probe:8080
   OIDC_CLIENT_ID: recovery
   OIDC_CLIENT_SECRET: ${OIDC_SECRET}
+  NODE_EXTRA_CA_CERTS: /ca/issuer.pem
   UPDATER_URL: ""
   LOG_LEVEL: error
   APP_ROLE: web
@@ -39,7 +40,13 @@ x-crm: &crm
   <<: *runtime
   AUTH_SECRET: ${CRM_AUTH}
   ENCRYPTION_KEY: ${CRM_KEY}
-  OIDC_AUTO_CREATE_USERS: "true"
+
+x-backups: &backups
+  <<: *runtime
+  AUTH_SECRET: ${BACKUPS_AUTH}
+  ENCRYPTION_KEY: ${BACKUPS_KEY}
+  AGENT_PART_MB: "1"
+  AGENT_POLL_SECONDS: "5"
 
 x-agent: &agent
   image: ${AGENT_IMAGE}
@@ -75,51 +82,62 @@ services:
     networks: [source]
     environment:
       <<: *hub
-      APP_URL: http://hub:3000
+      APP_URL: https://hub:3000
       DATABASE_URL: postgres://app:${DB_PASSWORD}@hub-db:5432/app
-    volumes: [files:/data/files]
+    volumes: [files:/data/files, issuer-ca:/ca:ro]
   crm:
     <<: *web
     image: ${CRM_IMAGE}
     networks: [source]
     environment:
       <<: *crm
-      APP_URL: http://crm:3000
+      APP_URL: https://crm:3000
       DATABASE_URL: postgres://app:${DB_PASSWORD}@crm-db:5432/app
+    volumes: [issuer-ca:/ca:ro]
   hub-new:
     <<: *web
     image: ${HUB_IMAGE}
     networks: [hub-clean]
     environment:
       <<: *hub
-      APP_URL: http://hub-new:3000
+      APP_URL: https://hub-new:3000
       DATABASE_URL: postgres://app:${DB_PASSWORD}@hub-new-db:5432/app
-    volumes: [restored:/data/files]
+    volumes: [restored:/data/files, issuer-ca:/ca:ro]
   crm-new:
     <<: *web
     image: ${CRM_IMAGE}
     networks: [crm-clean]
     environment:
       <<: *crm
-      APP_URL: http://crm-new:3000
+      APP_URL: https://crm-new:3000
       DATABASE_URL: postgres://app:${DB_PASSWORD}@crm-new-db:5432/app
+    volumes: [issuer-ca:/ca:ro]
   probe:
     image: node:26.13.1-bookworm-slim
-    networks: [source, hub-clean, crm-clean]
+    networks: [source, hub-clean, crm-clean, administration]
     command: ["sleep", "infinity"]
-    volumes: ["./probe.mjs:/probe.mjs:ro"]
+    environment:
+      OIDC_CLIENT_SECRET: ${OIDC_SECRET}
+    tmpfs: [/tmp]
+    volumes: ["./probe.mjs:/probe.mjs:ro", issuer-ca:/ca]
   backups:
     <<: *web
     image: ${BACKUPS_IMAGE}
-    networks: [storage]
+    networks: [storage, administration]
+    volumes: [issuer-ca:/ca:ro]
     environment:
-      <<: *runtime
-      APP_URL: http://backups:3000
+      <<: *backups
+      APP_URL: https://backups:3000
       DATABASE_URL: postgres://app:${DB_PASSWORD}@catalog:5432/app
-      AUTH_SECRET: ${BACKUPS_AUTH}
-      ENCRYPTION_KEY: ${BACKUPS_KEY}
-      AGENT_PART_MB: "1"
-      AGENT_POLL_SECONDS: "5"
+  backups-new:
+    <<: *web
+    image: ${BACKUPS_IMAGE}
+    networks: [storage, administration]
+    volumes: [issuer-ca:/ca:ro]
+    environment:
+      <<: *backups
+      APP_URL: https://backups-new:3000
+      DATABASE_URL: postgres://app:${DB_PASSWORD}@catalog-new:5432/app
   hub-agent:
     <<: *agent
     environment:
@@ -135,7 +153,7 @@ services:
     environment:
       APP_NAME: crm
       APP_IMAGE: ${CRM_IMAGE}
-      APP_SECRETS: AUTH_SECRET,ENCRYPTION_KEY
+      APP_SECRETS: AUTH_SECRET,ENCRYPTION_KEY,OIDC_CLIENT_SECRET
       BACKUP_URL: http://backups:3000
       BACKUP_TOKEN: ${CRM_TOKEN:-}
       DATABASE_URL: postgres://agent:${CRM_READER}@crm-db:5432/app
@@ -163,11 +181,13 @@ services:
     entrypoint: ["sleep", "infinity"]
 
 volumes:
+  issuer-ca:
   files:
   restored:
   bucket:
 
 networks:
+  administration: { internal: true }
   source: { internal: true }
   storage: { internal: true }
   hub-clean: { internal: true }
