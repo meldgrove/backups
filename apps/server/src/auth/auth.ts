@@ -1,5 +1,5 @@
 import { betterAuth } from "better-auth";
-import { APIError, createAuthMiddleware } from "better-auth/api";
+import { APIError, createAuthMiddleware, addOAuthServerContext } from "better-auth/api";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { genericOAuth } from "better-auth/plugins";
 import { eq, sql } from "drizzle-orm";
@@ -8,14 +8,10 @@ import { getDb } from "../db/client";
 import { accounts, authRateLimits, sessions, users, verifications } from "../db/schema";
 import { CLIENT_IP_HEADER } from "../http/client-ip";
 import { logger } from "../logger";
-import { checkAccessAtSignIn, checkProviderUserInfo } from "./sign-in";
+import { sessionProof, staffProfile } from "./sign-in";
+import { currentPolicy } from "./policy";
 
-/**
- * Sign-in only through the OpenID Connect provider. Anyone the provider
- * knows may try; the provider must vouch for the email address
- * (`checkProviderUserInfo`), and a session starts only for admins
- * (`checkAccessAtSignIn`: ADMIN_EMAILS or ADMIN_GROUPS).
- */
+/** External OIDC only. A reviewed administrator mapping is required. */
 function createAuth() {
   const settings = config();
   const appUrl = new URL(settings.APP_URL);
@@ -25,6 +21,8 @@ function createAuth() {
     basePath: "/api/auth",
     secret: settings.AUTH_SECRET,
     trustedOrigins: [settings.APP_URL],
+    // Provider errors can contain tokens, addresses and response payloads.
+    logger: { level: "warn", log: (level) => logger.warn({ authLevel: level }, "sign-in library warning") },
     database: drizzleAdapter(getDb(), {
       provider: "pg",
       schema: {
@@ -43,29 +41,14 @@ function createAuth() {
     },
     emailAndPassword: { enabled: false },
     session: {
-      // Sessions end SESSION_HOURS after sign-in, used or not: access is
-      // checked again at the next sign-in.
       expiresIn: 60 * 60 * settings.SESSION_HOURS,
       disableSessionRefresh: true,
-      // Short cache: losing access takes effect within a minute.
-      cookieCache: { enabled: true, maxAge: 60 },
-    },
-    user: {
-      // Before a person is created, linked or signed in: the provider must
-      // vouch for the email address.
-      validateUserInfo: ({ user }) => checkProviderUserInfo(user),
+      cookieCache: { enabled: false },
+      additionalFields: { staffRevision: { type: "string", required: false, input: false } },
     },
     account: {
-      // A person whose account at the provider changed (e.g. recreated)
-      // keeps their entry. Only an address the provider verified links,
-      // unless OIDC_REQUIRE_EMAIL_VERIFIED is off: then the provider is trusted.
-      accountLinking: {
-        enabled: true,
-        trustedProviders: settings.OIDC_REQUIRE_EMAIL_VERIFIED ? [] : ["oidc"],
-        allowDifferentEmails: false,
-        requireLocalEmailVerified: false,
-        updateUserInfoOnLink: true,
-      },
+      accountLinking: { enabled: false, disableImplicitLinking: true },
+      updateAccountOnSignIn: false,
     },
     rateLimit: {
       enabled: true,
@@ -81,14 +64,22 @@ function createAuth() {
       // Sign-in only through the provider's redirect (authorization code
       // flow), never with an ID token the browser sends.
       before: createAuthMiddleware(async (ctx) => {
-        if (
-          ctx.path === "/sign-in/social" &&
-          (ctx.body as { idToken?: unknown } | undefined)?.idToken !== undefined
-        ) {
-          throw new APIError("BAD_REQUEST", {
-            code: "id_token_sign_in",
-            message: "Sign in through the provider",
-          });
+        if (ctx.path === "/sign-in/social" || ctx.path.startsWith("/callback/")) {
+          const provider = ctx.context.socialProviders.find((item) => item.id === "oidc");
+          const policy = await currentPolicy(getDb());
+          if (!policy || (provider && provider.issuer !== policy.policy.issuer))
+            throw new APIError("FORBIDDEN", {
+              code: "staff_locked",
+              message: "Staff sign-in is unavailable.",
+            });
+          if (ctx.path === "/sign-in/social") {
+            if ((ctx.body as { idToken?: unknown } | undefined)?.idToken !== undefined)
+              throw new APIError("BAD_REQUEST", {
+                code: "id_token_sign_in",
+                message: "Sign in through the provider",
+              });
+            await addOAuthServerContext({ staffRevision: policy.id });
+          }
         }
       }),
     },
@@ -101,11 +92,13 @@ function createAuth() {
             clientId: settings.OIDC_CLIENT_ID,
             clientSecret: settings.OIDC_CLIENT_SECRET,
             scopes: settings.OIDC_SCOPES.split(/\s+/).filter(Boolean),
-            pkce: settings.OIDC_PKCE,
-            // Anyone may sign in; the session hook below checks access.
-            disableImplicitSignUp: false,
-            // Name and picture follow the provider at every sign-in.
-            overrideUserInfo: true,
+            pkce: true,
+            requireIdTokenVerification: true,
+            disableSignUp: true,
+            disableImplicitSignUp: true,
+            overrideUserInfo: false,
+            getUserInfo: staffProfile,
+            accountSubject: ({ profile }) => profile.sub ?? "",
           },
         ],
       }),
@@ -115,8 +108,15 @@ function createAuth() {
         create: {
           // Access is checked at every sign-in; no access, no session.
           before: async (session) => {
-            if (!(await checkAccessAtSignIn(session.userId))) return false;
-            return { data: session };
+            const proof = await sessionProof(session.userId);
+            if (!proof) return false;
+            return {
+              data: {
+                ...session,
+                staffRevision: proof.revision,
+                expiresAt: new Date(Math.min(session.expiresAt.getTime(), proof.expiresAt.getTime())),
+              },
+            };
           },
           after: async (session) => {
             await getDb()

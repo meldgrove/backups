@@ -5,7 +5,7 @@ import { closeDb, getDb } from "./db/client";
 import { runMigrations } from "./db/migrate";
 import { sealHeartbeatUrl } from "./alerts/notify";
 import { createApp } from "./http/app";
-import { revokeRemovedAdmins, warnAboutSignIn } from "./auth/bootstrap";
+import { currentPolicy } from "./auth/policy";
 import { flushErrorReports } from "./error-reporting";
 import { abortAllUploads, failOrphanedUploads, sweepCancelledUploads } from "./sources/agent";
 import { startWorker, type Stop } from "./worker";
@@ -29,9 +29,9 @@ async function main() {
   let server: ReturnType<typeof serve> | undefined;
   const stops: Stop[] = [];
   if (role === "all" || role === "web") {
-    await revokeRemovedAdmins(getDb());
     await failOrphanedUploads(getDb());
-    warnAboutSignIn();
+    if (!(await currentPolicy(getDb())))
+      logger.warn("staff sign-in locked: review the provider and run cli staff plan");
     const app = createApp();
     server = serve({ fetch: app.fetch, port: settings.PORT, hostname: settings.HOST }, (info) => {
       logger.info({ port: info.port, url: settings.APP_URL }, "web app listening");

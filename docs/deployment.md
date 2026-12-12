@@ -164,7 +164,7 @@ run the commands as root (`sudo -i`).
    `chmod 600 .env`) and set production values: `BACKUPS_VERSION` (a series
    such as `0.1`), `APP_URL`, `DATABASE_URL`, a new `AUTH_SECRET` and a new
    `ENCRYPTION_KEY` (each `openssl rand -base64 32`), the `OIDC_*` values,
-   the admins in `ADMIN_EMAILS` or `ADMIN_GROUPS`, `TZ` (the schedules'
+   `ADMIN_GROUPS` for group mode, `TZ` (the schedules'
    time zone, e.g. `Europe/Berlin`), and `UPDATER_TOKEN`
    (`openssl rand -hex 32`; recommended, see
    [Protect the update service](#protect-the-update-service)). Remove `NODE_ENV=development`,
@@ -175,7 +175,9 @@ run the commands as root (`sudo -i`).
    `DATABASE_URL=postgres://backups:<POSTGRES_PASSWORD>@postgres:5432/backups`.
    Keep a copy of `.env` with the recovery kit: `ENCRYPTION_KEY` opens the
    secrets the database stores.
-5. **Start:** `docker compose up -d --pull always`.
+5. **Start:** `docker compose up -d --pull always`. Then
+   [review and assign the administrators](configuration.md#sign-in-and-admins).
+   Sign-in stays locked until the first mapping is applied, including on upgrade.
 6. **HTTPS:** point the domain's DNS at the server, install Caddy
    (`apt install caddy`), and put this site into `/etc/caddy/Caddyfile`, in
    place of the package's example site `:80` and next to the sites of other

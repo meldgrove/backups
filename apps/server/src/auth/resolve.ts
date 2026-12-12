@@ -1,6 +1,7 @@
 import { and, eq, gt } from "drizzle-orm";
 import type { Db } from "../db/client";
 import { sessions, users } from "../db/schema";
+import { currentPolicy } from "./policy";
 import { auth } from "./auth";
 import type { UserPrincipal } from "./principal";
 
@@ -8,7 +9,8 @@ import type { UserPrincipal } from "./principal";
 export async function resolveSession(db: Db, headers: Headers): Promise<UserPrincipal | null> {
   const session = await auth().api.getSession({ headers });
   if (!session) return null;
-  // The cookie cache can outlive a revoked session by a minute; check the row.
+  const active = await currentPolicy(db);
+  if (!active) return null;
   const [row] = await db
     .select({
       id: users.id,
@@ -19,7 +21,13 @@ export async function resolveSession(db: Db, headers: Headers): Promise<UserPrin
     })
     .from(sessions)
     .innerJoin(users, eq(users.id, sessions.userId))
-    .where(and(eq(sessions.id, session.session.id), gt(sessions.expiresAt, new Date())));
+    .where(
+      and(
+        eq(sessions.id, session.session.id),
+        eq(sessions.staffRevision, active.id),
+        gt(sessions.expiresAt, new Date()),
+      ),
+    );
   if (!row || !row.isAdmin) return null;
   return { kind: "user", ...row };
 }

@@ -57,6 +57,7 @@
   ],
   "users": [
     {
+      "id": "407b3fc6-c1e6-41f0-b1a6-6b98fee64811",
       "username": "ada",
       "enabled": true,
       "email": "ada@example.org",
@@ -73,6 +74,7 @@
       "groups": ["/staff"]
     },
     {
+      "id": "407b3fc6-c1e6-41f0-b1a6-6b98fee64812",
       "username": "grace",
       "enabled": true,
       "email": "grace@example.org",
@@ -89,6 +91,7 @@
       "groups": ["/staff", "/backup-admins"]
     },
     {
+      "id": "407b3fc6-c1e6-41f0-b1a6-6b98fee64813",
       "username": "rita",
       "enabled": true,
       "email": "rita@example.org",
