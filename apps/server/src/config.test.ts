@@ -35,14 +35,11 @@ describe("config", () => {
     );
   });
 
-  it("reads the admins by address and by group", () => {
+  it("reads the configured administrator groups", () => {
     const settings = configWith({
-      ADMIN_EMAILS: " Ada@Example.org , grace@example.org",
       ADMIN_GROUPS: "/it, /backup-admins",
     })();
-    expect(settings.adminEmails).toEqual(["ada@example.org", "grace@example.org"]);
     expect(settings.adminGroups).toEqual(["/it", "/backup-admins"]);
-    expect(configWith({ ADMIN_EMAILS: "not-an-address" })).toThrow(/Not an email address/);
   });
 
   it("checks the time zone", () => {

@@ -1,12 +1,28 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { getOAuthState } from "better-auth/api";
+import { and, eq } from "drizzle-orm";
 import { config } from "../config";
+import { audit } from "../core/audit";
 import { getDb } from "../db/client";
-import { accounts, users } from "../db/schema";
-import { logger } from "../logger";
-import { isEnvironmentAdmin } from "./bootstrap";
+import { sessions, staffRevisions, users, type StaffPolicy } from "../db/schema";
+import { configured, currentPolicy } from "./policy";
 
-/** The claims of a JWT, without checking its signature (the sign-in already verified the ID token). */
-export function jwtClaims(token: string | null | undefined): Record<string, unknown> | null {
+type Proof = { userId: string; revision: string; expiresAt: Date };
+// Scope the proof to one redirect callback. Neither account rows nor the
+// browser supply a token for the session hook, even on parallel sign-ins.
+const proofs = new AsyncLocalStorage<{ staff?: Proof }>();
+export function withStaffRequest<T>(run: () => T): T {
+  return proofs.run({}, run);
+}
+
+export async function sessionProof(userId: string) {
+  const proof = proofs.getStore()?.staff;
+  if (!proof || proof.userId !== userId || proof.expiresAt <= new Date()) return null;
+  return (await currentPolicy(getDb()))?.id === proof.revision ? proof : null;
+}
+
+/** Read the verified ID token only inside Better Auth's OIDC profile hook. */
+function claimsOf(token: string | undefined) {
   const payload = token?.split(".")[1];
   if (!payload) return null;
   try {
@@ -17,156 +33,122 @@ export function jwtClaims(token: string | null | undefined): Record<string, unkn
   }
 }
 
-/** A claim by name; a dotted name reads a nested claim, e.g. `realm_access.roles`. */
-export function readClaim(claims: Record<string, unknown> | null, name: string): unknown {
-  if (!claims) return undefined;
-  if (name in claims) return claims[name];
+/** A dotted claim name can refer to a nested provider attribute. */
+function readClaim(claims: Record<string, unknown>, name: string): unknown {
+  if (Object.hasOwn(claims, name)) return claims[name];
   let value: unknown = claims;
   for (const part of name.split(".")) {
-    if (typeof value !== "object" || value === null) return undefined;
+    if (typeof value !== "object" || value === null || !Object.hasOwn(value, part)) return undefined;
     value = (value as Record<string, unknown>)[part];
   }
   return value;
 }
 
-/** Group names from a claim value: a list, or one comma-separated string. */
-export function claimGroups(value: unknown): string[] {
-  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === "string");
-  if (typeof value === "string") {
-    return value
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean);
+async function member(policy: StaffPolicy, claims: Record<string, unknown>, accessToken?: string) {
+  let profile = claims;
+  if (policy.source === "userinfo") {
+    if (!accessToken) return false;
+    const discovery = await fetch(policy.issuer.replace(/\/+$/, "") + "/.well-known/openid-configuration", {
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!discovery.ok) return false;
+    const metadata = (await discovery.json()) as { issuer?: unknown; userinfo_endpoint?: unknown };
+    if (metadata.issuer !== policy.issuer || typeof metadata.userinfo_endpoint !== "string") return false;
+    const url = new URL(metadata.userinfo_endpoint);
+    if (url.protocol !== "https:" && (url.protocol !== "http:" || config().NODE_ENV === "production"))
+      return false;
+    const response = await fetch(url, {
+      headers: { authorization: "Bearer " + accessToken, accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) return false;
+    profile = (await response.json()) as Record<string, unknown>;
+    if (profile.sub !== claims.sub) return false;
   }
-  return [];
-}
-
-const trimSlashes = (group: string) => group.replace(/^\/+|\/+$/g, "");
-
-/**
- * True when one of `groups` is one of `allowed`, or below it: Keycloak
- * group paths count their subgroups (`/staff` admits `/staff/it`).
- * Leading slashes do not matter.
- */
-export function inAllowedGroup(groups: string[], allowed: string[]): boolean {
-  const wanted = allowed.map(trimSlashes);
-  return groups
-    .map(trimSlashes)
-    .some((group) => wanted.some((item) => group === item || group.startsWith(`${item}/`)));
-}
-
-let userInfoEndpoint: string | null | undefined;
-
-/** The userinfo answer for `subject`; an answer about anyone else is an error. */
-async function userInfoClaims(accessToken: string, subject: string): Promise<Record<string, unknown> | null> {
-  if (userInfoEndpoint === undefined) {
-    const discovery = await fetch(
-      `${config().OIDC_ISSUER.replace(/\/+$/, "")}/.well-known/openid-configuration`,
-      {
-        signal: AbortSignal.timeout(10_000),
-      },
-    );
-    const body = (await discovery.json().catch(() => null)) as { userinfo_endpoint?: unknown } | null;
-    userInfoEndpoint = typeof body?.userinfo_endpoint === "string" ? body.userinfo_endpoint : null;
-  }
-  if (!userInfoEndpoint) return null;
-  const response = await fetch(userInfoEndpoint, {
-    headers: { authorization: `Bearer ${accessToken}`, accept: "application/json" },
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!response.ok) throw new Error(`The provider's userinfo endpoint answered HTTP ${response.status}`);
-  const claims = (await response.json().catch(() => null)) as Record<string, unknown> | null;
-  // OpenID Connect Core 5.3.2: the answer must be about the person who signed in.
-  if (claims?.sub !== subject) throw new Error("The provider's userinfo answer is about another subject");
-  return claims;
-}
-
-/** The groups of the sign-in (ADMIN_GROUPS): the claim in the ID token, else in the userinfo response. */
-async function signInGroups(account: {
-  accountId: string;
-  idToken: string | null;
-  accessToken: string | null;
-}): Promise<string[]> {
-  const claim = config().OIDC_GROUPS_CLAIM;
-  const idClaims = jwtClaims(account.idToken);
-  const fromIdToken = readClaim(idClaims, claim);
-  if (fromIdToken !== undefined) return claimGroups(fromIdToken);
-  if (!account.accessToken) return [];
-  const subject = typeof idClaims?.sub === "string" ? idClaims.sub : account.accountId;
-  return claimGroups(readClaim(await userInfoClaims(account.accessToken, subject), claim));
-}
-
-/**
- * Asked by Better Auth before it creates, links or signs in a person from
- * the provider's answer: the provider must vouch for the email address
- * (`email_verified`). ADMIN_EMAILS names admins by address, and an
- * address someone merely typed in at the provider must not reach it.
- * OIDC_REQUIRE_EMAIL_VERIFIED=false turns this off for providers that do
- * not send the claim.
- */
-export function checkProviderUserInfo(user: {
-  id?: unknown;
-  emailVerified?: unknown;
-}): { error: string; errorDescription: string } | undefined {
-  if (!config().OIDC_REQUIRE_EMAIL_VERIFIED || user.emailVerified === true) return undefined;
-  logger.info(
-    { userId: typeof user.id === "string" ? user.id : undefined },
-    "sign-in refused: email address not verified by the provider",
+  const groups = readClaim(profile, config().OIDC_GROUPS_CLAIM);
+  return (
+    Array.isArray(groups) &&
+    groups.every((item) => typeof item === "string") &&
+    config().adminGroups.some((group) => groups.includes(group))
   );
-  return {
-    error: "email_not_verified",
-    errorDescription: "The provider has not verified this email address",
-  };
 }
 
 /**
- * Decides at every sign-in whether a person may use the app: only admins
- * may, from ADMIN_EMAILS or ADMIN_GROUPS. Returns false to refuse the
- * session. The provider's tokens are needed only for this check:
- * afterwards none are kept.
+ * Better Auth verifies the ID token against discovery, JWKS and nonce.
+ * Also pin the issuer to the reviewed configuration and require the exact
+ * subject link. A provider email never selects or changes an app user.
  */
-export async function checkAccessAtSignIn(userId: string): Promise<boolean> {
-  try {
-    return await mayUseApp(userId);
-  } finally {
-    await getDb()
-      .update(accounts)
-      .set({ accessToken: null, refreshToken: null, idToken: null })
-      .where(eq(accounts.userId, userId))
-      .catch((error: unknown) =>
-        logger.warn({ err: error, userId }, "could not remove the provider's tokens"),
-      );
-  }
-}
-
-async function adminSourceOf(userId: string, email: string): Promise<"email" | "group" | null> {
-  if (isEnvironmentAdmin(email)) return "email";
-  const groups = config().adminGroups;
-  if (groups.length === 0) return null;
-  const [account] = await getDb()
-    .select({ accountId: accounts.accountId, idToken: accounts.idToken, accessToken: accounts.accessToken })
-    .from(accounts)
-    .where(and(eq(accounts.userId, userId), eq(accounts.providerId, "oidc")))
-    .orderBy(desc(accounts.updatedAt))
-    .limit(1);
-  if (!account) return null;
-  try {
-    return inAllowedGroup(await signInGroups(account), groups) ? "group" : null;
-  } catch (error) {
-    logger.warn({ err: error, userId }, "sign-in refused: could not read the groups");
-    return null;
-  }
-}
-
-async function mayUseApp(userId: string): Promise<boolean> {
+export async function staffProfile(tokens: { idToken?: string; accessToken?: string }) {
+  const request = proofs.getStore();
+  const state = await getOAuthState();
+  const revision = state?.serverContext?.staffRevision;
+  const claims = claimsOf(tokens.idToken);
+  if (!request || !claims || typeof revision !== "string") return null;
+  const { iss, sub, iat, exp, aud, azp } = claims;
   const db = getDb();
-  const [user] = await db.select().from(users).where(eq(users.id, userId));
-  if (!user) return false;
-  const source = await adminSourceOf(userId, user.email);
-  await db
-    .update(users)
-    .set({ isAdmin: source !== null, adminSource: source, updatedAt: sql`now()` })
-    .where(eq(users.id, userId));
-  if (!source) logger.info({ userId }, "sign-in refused: not an admin");
-  return source !== null;
+  const active = await currentPolicy(db);
+  if (
+    !active ||
+    active.id !== revision ||
+    active.policy.issuer !== iss ||
+    typeof sub !== "string" ||
+    !sub ||
+    typeof iat !== "number" ||
+    typeof exp !== "number" ||
+    iat > Date.now() / 1000 + 30 ||
+    (((Array.isArray(aud) && aud.length > 1) || azp !== undefined) && azp !== active.policy.clientId)
+  )
+    return null;
+  const policy = active.policy;
+  const expiresAt = new Date(
+    Math.min(exp, iat + policy.maxAgeSeconds, Date.now() / 1000 + policy.maxAgeSeconds) * 1000,
+  );
+  const allowed =
+    expiresAt > new Date() &&
+    (policy.mode === "local" || (await member(policy, claims, tokens.accessToken).catch(() => false)));
+  return db.transaction(async (tx) => {
+    const [live] = await tx
+      .select()
+      .from(staffRevisions)
+      .where(and(eq(staffRevisions.id, revision), eq(staffRevisions.active, true)))
+      .for("share");
+    if (!live || !configured(live.policy)) return null;
+    const link = live.links.find((item) => item.subject === sub);
+    if (!link) return null;
+    const [user] = await tx.select().from(users).where(eq(users.id, link.userId)).for("update");
+    if (!user || user.adminSource !== (policy.mode === "groups" ? "group" : "local")) return null;
+    if (!allowed) {
+      await tx.delete(sessions).where(eq(sessions.userId, user.id));
+      if (policy.mode === "groups")
+        await tx.update(users).set({ isAdmin: false, updatedAt: new Date() }).where(eq(users.id, user.id));
+      await audit(tx, null, {
+        action: "staff.denied",
+        entityType: "user",
+        entityId: user.id,
+        summary: "Ended administrator sessions after a failed access check",
+      });
+      return null;
+    }
+    if (!user.isAdmin) {
+      if (policy.mode !== "groups") return null;
+      await tx.update(users).set({ isAdmin: true, updatedAt: new Date() }).where(eq(users.id, user.id));
+      await audit(tx, null, {
+        action: "staff.verified",
+        entityType: "user",
+        entityId: user.id,
+        summary: "Verified group membership for an assigned administrator",
+      });
+    }
+    request.staff = { userId: user.id, revision, expiresAt };
+    return {
+      sub,
+      id: sub,
+      email: user.email,
+      emailVerified: false,
+      name: user.name,
+      image: user.image ?? undefined,
+    };
+  });
 }

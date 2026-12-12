@@ -9,6 +9,7 @@ import { authenticate, requestId, requestLog, sameOrigin } from "./middleware";
 import { compression } from "./compression";
 import { webApp } from "./static";
 import { auth } from "../auth/auth";
+import { withStaffRequest } from "../auth/sign-in";
 import { CLIENT_IP_HEADER, clientIp } from "./client-ip";
 import { API_MODULES } from "../modules";
 import { agentRoutes } from "../modules/agent";
@@ -117,14 +118,16 @@ export function createApp() {
     const headers = new Headers(c.req.raw.headers);
     headers.set(CLIENT_IP_HEADER, clientIp(c) ?? "unknown");
     const body = c.req.method === "GET" ? undefined : c.req.raw.body;
-    return auth().handler(
-      new Request(c.req.raw.url, {
-        method: c.req.method,
-        headers,
-        body,
-        duplex: "half",
-        signal: c.req.raw.signal,
-      } as RequestInit),
+    return withStaffRequest(() =>
+      auth().handler(
+        new Request(c.req.raw.url, {
+          method: c.req.method,
+          headers,
+          body,
+          duplex: "half",
+          signal: c.req.raw.signal,
+        } as RequestInit),
+      ),
     );
   });
 

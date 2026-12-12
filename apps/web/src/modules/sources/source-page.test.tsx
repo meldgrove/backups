@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { agentInfo, appSource, driveSource, IDS, run, s3Source } from "@/test-fixtures";
+import { agentInfo, appSource, driveSource, githubSource, IDS, run, s3Source } from "@/test-fixtures";
 import { renderPage, requests, stubApi } from "@/test-utils";
 import { SourcePage } from "./source-page";
 
@@ -68,6 +68,7 @@ describe("source page", () => {
           items: 1234,
           bytes: 5 * 1024 ** 3,
           freeBytes: 80 * 1024 ** 3,
+          skipped: { items: 12, bytes: 40 * 1024 ** 3 },
         },
       },
     });
@@ -79,26 +80,35 @@ describe("source page", () => {
     expect(alert).toHaveTextContent("The service account sees the drive.");
     expect(alert).toHaveTextContent("Items found: 1,234");
     expect(alert).toHaveTextContent("Size: 5 GB");
-    expect(alert).toHaveTextContent("Free space for the local copy: 80 GB");
+    expect(alert).toHaveTextContent("Free space for downloads: 80 GB");
+    expect(alert).toHaveTextContent("Skipped by the settings: 12 files, 40 GB");
+    expect(screen.getByText("None: every file is backed up")).toBeVisible();
   });
 
   it("pauses with the current settings and without secrets", async () => {
-    const fetch = stubSource(driveSource(), {
+    const skip = { videos: true, fileTypes: ["psd"], folders: ["Raw footage"], largerThan: 5 * 1024 ** 3 };
+    const fetch = stubSource(driveSource({ config: { ...driveSource().config, skip } as never }), {
       [`PUT /sources/${IDS.drive}`]: { body: driveSource({ enabled: false, status: "paused" }) },
     });
     const user = userEvent.setup();
     renderPage(<SourcePage id={IDS.drive} />);
-    await user.click(await screen.findByRole("button", { name: "Pause" }));
+    // The overview says what the source skips.
+    expect(await screen.findByText("Video files")).toBeVisible();
+    expect(screen.getByText("File types: psd")).toBeVisible();
+    expect(screen.getByText("Folders: Raw footage")).toBeVisible();
+    expect(screen.getByText("Files larger than 5 GB")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Pause" }));
     await waitFor(() => expect(requests(fetch, `PUT /sources/${IDS.drive}`)).toHaveLength(1));
     expect(requests(fetch, `PUT /sources/${IDS.drive}`)[0]!.body).toEqual({
       kind: "google_drive",
       name: "Team drive",
       enabled: false,
       schedule: { type: "daily", time: "02:00" },
-      retention: { daily: 14, weekly: 8, monthly: 12, yearly: 0 },
+      retention: { last: 0, hourly: 0, daily: 14, weekly: 8, monthly: 12, yearly: 0 },
       config: {
         subject: "backup@example.org",
         scope: { type: "shared_drive", driveId: "0AbCdEfGhIjKlMnOp" },
+        skip,
       },
     });
     expect(await screen.findByRole("button", { name: "Resume" })).toBeVisible();
@@ -175,5 +185,21 @@ describe("source page", () => {
     renderPage(<SourcePage id={IDS.s3} />);
     expect(await screen.findByText("acme-library/originals")).toBeVisible();
     expect(screen.getByText("https://fsn1.your-objectstorage.com")).toBeVisible();
+  });
+
+  it("names a GitHub source's repositories, the first ten of them", async () => {
+    const repositories = Array.from({ length: 12 }, (_, index) => `acme/repo-${index + 1}`);
+    stubSource(githubSource({ config: { organization: null, repositories, tokenHint: "…c0de" } }));
+    renderPage(<SourcePage id={IDS.github} />);
+    expect(await screen.findByText("acme/repo-1")).toBeVisible();
+    expect(screen.getByText("acme/repo-10")).toBeVisible();
+    expect(screen.queryByText("acme/repo-11")).not.toBeInTheDocument();
+    expect(screen.getByText("and 2 more")).toBeVisible();
+  });
+
+  it("names the organization of a GitHub source that backs up all its active repositories", async () => {
+    stubSource(githubSource({ config: { organization: "acme", repositories: [], tokenHint: "…c0de" } }));
+    renderPage(<SourcePage id={IDS.github} />);
+    expect(await screen.findByText("All active repositories of acme")).toBeVisible();
   });
 });

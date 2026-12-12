@@ -2,6 +2,7 @@ import { ZodError } from "zod";
 import { AppError, CONCURRENT_CHANGE_CODES, databaseErrorCode, zodFieldErrors } from "../http/errors";
 import { logger } from "../logger";
 import { UsageError, type CliIo } from "./io";
+import { staffCommand } from "./staff";
 import { notifications } from "./notifications";
 import { settingsCommand, type Setting } from "./settings";
 import { sources, sourcesCommand, tokensCommand } from "./sources";
@@ -27,7 +28,13 @@ Settings:
                                                    sources without --id: add a source
   cli settings remove sources --id <id> [--snapshots keep|forget]
   cli settings test <name> [--id <id>]             what the page's test button does
-  cli settings test notifications --email|--heartbeat
+  cli settings test notifications --email|--slack|--heartbeat
+
+Staff sign-in:
+  cli staff status                                 app user IDs and link state
+  cli staff plan < staff.json                      review an administrator mapping
+  cli staff apply --review HASH < staff.json       apply the reviewed mapping
+  cli staff rollback --revision UUID               restore the preceding provider mapping
 
 Target:
   cli target initialize                            create the restic repository, with a new password
@@ -103,6 +110,8 @@ export async function runCli(args: string[], io: CliIo): Promise<number> {
         return 0;
       case "settings":
         return await settingsCommand(rest, io, SETTINGS);
+      case "staff":
+        return await staffCommand(rest, io);
       case "target":
         return await targetCommand(rest, io);
       case "sources":

@@ -22,6 +22,11 @@ export const messages = defineMessages({
     kindGoogleDrive: "A shared drive or folders of Google Workspace, through a service account.",
     kindPersonio: "People with their attributes, and their documents, through Personio's API.",
     kindS3Bucket: "The files in an S3-compatible bucket, such as an app's uploads, through a read-only key.",
+    kindGithub: "GitHub repositories with every branch and tag, and their wikis, through a read-only token.",
+    kindHubSpot:
+      "Contacts, companies, deals, tickets and activities with every property, through a HubSpot service key.",
+    kindGmail: "The mailboxes of Google Workspace users, with their labels, through a service account.",
+    kindNotion: "The pages and databases of Notion teamspaces, with their files, through an integration.",
     chooseTitle: "Add source",
     chooseDescription: "Choose what to back up.",
     // Back up now
@@ -54,9 +59,18 @@ export const messages = defineMessages({
     timezoneUnknown: "Times are in the server's time zone.",
     retention: "Retention",
     retentionHint:
-      "Keeps the newest snapshot of each of the last N days, weeks, months and years. The newest snapshot is always kept; the daily upkeep removes the others.",
+      "Keeps the last N snapshots and the newest snapshot of each of the last N hours, days, weeks, months and years. The newest snapshot is always kept; the daily upkeep removes the others.",
     retentionSummary: "With these numbers: the newest snapshot of each of the last {list}.",
+    retentionSummaryLast: "With these numbers: the last {count} snapshots.",
+    retentionSummaryLast_one: "With these numbers: the newest snapshot.",
+    retentionSummaryLastAnd:
+      "With these numbers: the last {count} snapshots and the newest snapshot of each of the last {list}.",
+    retentionSummaryLastAnd_one: "With these numbers: the newest snapshot of each of the last {list}.",
     retentionNone: "These numbers keep no snapshot.",
+    retentionHourly:
+      "Backups run every few hours, but with these numbers the upkeep can remove snapshots taken on the same day. Set Snapshots or Hours to keep more.",
+    keepLast: "Snapshots",
+    keepHourly: "Hours",
     keepDaily: "Days",
     keepWeekly: "Weeks",
     keepMonthly: "Months",
@@ -87,10 +101,13 @@ export const messages = defineMessages({
     driveTitle: "Google Drive",
     subject: "Workspace user to act as",
     subjectHint:
-      "The service account reads as this user. The user must be a member of the shared drive, or have the folders shared with them.",
+      "The service account reads as this user. The user must be a member of the shared drives, or have the folders shared with them.",
     scope: "What to back up",
     scopeSharedDrive: "A shared drive",
     scopeFolders: "Folders",
+    scopeAllSharedDrives: "All shared drives",
+    allSharedDrivesHint:
+      "Every shared drive the user is a member of, each in a folder named after the drive. Shared drives the user joins later are backed up too.",
     driveId: "Shared drive ID",
     driveIdHint: "The last part of the address while the drive is open: drive.google.com/drive/folders/<ID>.",
     folderId: "Folder ID",
@@ -109,6 +126,13 @@ export const messages = defineMessages({
       "In the Google Admin console (Security → Access and data control → API controls → Domain-wide delegation), add the key's client ID with this scope:",
     clientId: "Client ID",
     clientIdUnknown: "The client ID shows here once a key is pasted.",
+    // Gmail
+    gmailTitle: "Gmail",
+    gmailHelp:
+      "Each message is saved as an .eml file, and each mailbox's labels in labels.json. Spam and trash are left out.",
+    mailboxes: "Mailboxes",
+    mailboxesHint: "The Workspace users whose mail to back up: one address per line, up to 100.",
+    addressError: "{address}: {message}",
     // Personio
     personioTitle: "Personio",
     personioHelp:
@@ -132,6 +156,57 @@ export const messages = defineMessages({
     s3PrefixHint: "Optional. Empty: the whole bucket.",
     s3AccessKey: "Access key",
     s3SecretKey: "Secret key",
+    // GitHub
+    githubTitle: "GitHub",
+    githubHelp:
+      "Each repository is saved with every branch, tag and pull request as a git bundle, and its wiki too when it has pages. Issues, pull request comments and releases are not part of a repository.",
+    githubScopeOrganization: "All active repositories of an organization",
+    githubScopeRepositories: "Selected repositories",
+    githubOrganization: "Organization",
+    githubOrganizationHint:
+      "Its name as in its address, e.g. acme for github.com/acme. Repositories added later are backed up too; archived ones are left out.",
+    githubRepositories: "Repositories",
+    githubRepositoriesHint: "One per line, as owner/name, e.g. acme/website. At most 200.",
+    githubToken: "Access token",
+    githubTokenHint:
+      "A fine-grained personal access token with read-only access to Contents and Metadata of the repositories (for an organization: all its repositories), or a classic token with the repo scope.",
+    repositories: "Repositories",
+    repositoriesOfOrganization: "All active repositories of {organization}",
+    moreRepositories: "and {count} more",
+    // HubSpot
+    hubspotTitle: "HubSpot",
+    hubspotHelp:
+      "Create a service key in HubSpot (Development → Keys → Service keys) with these read scopes, and paste the key. A legacy private app's token works too.",
+    hubspotScopes: "Read scopes",
+    accessToken: "Access token",
+    // Notion
+    notionTitle: "Notion",
+    notionHelp:
+      "Notion's API has no choice of teamspaces: the integration backs up the pages it is connected to, and their subpages and databases.",
+    notionStep1:
+      "In Notion, create an internal integration (Settings → Connections → Develop or manage integrations) with only the capability Read content.",
+    notionStep2:
+      "In each teamspace to back up, open each top-level page, then ••• → Connections → add the integration. Its subpages follow.",
+    notionStep3: "Paste the integration's secret here, then use Test.",
+    notionToken: "Internal integration secret",
+    notionTokenHint: "Starts with ntn_.",
+    // Files to skip
+    skipTitle: "Skip files",
+    skipHelp:
+      "Everything is backed up unless you skip it here. New backups leave skipped files out; earlier backups keep them until they expire.",
+    skipHelpNotion:
+      "Pages and databases are always backed up. Here you can skip files uploaded to them. New backups leave skipped files out; earlier backups keep them until they expire.",
+    skipVideos: "Skip video files",
+    skipVideosHint: "MP4, MOV, AVI, MKV and other video formats.",
+    skipFileTypes: "Skip these file types",
+    skipFileTypesHint: "Optional. File endings separated by commas, such as psd, iso, zip.",
+    skipFolders: "Skip these folders",
+    skipFoldersHint:
+      "Optional. One folder per line, skipped with everything in it. A name skips every folder with that name. To skip just one of them, add the folder above it, such as Marketing/Raw footage. Upper and lower case don't matter.",
+    skipLargerThan: "Skip files larger than",
+    skipLargerThanHint: "Optional. Leave empty to back up files of any size.",
+    skipUnit: "Unit",
+    skipEntryError: "{item}: {message}",
     // Buttons and results
     create: "Add source",
     save: "Save",
@@ -155,7 +230,8 @@ export const messages = defineMessages({
     testFailed: "Test failed",
     testItems: "Items found",
     testSize: "Size",
-    testFree: "Free space for the local copy",
+    testFree: "Free space for downloads",
+    testSkipped: "Skipped by the settings",
     dismiss: "Dismiss",
     edit: "Edit",
     pause: "Pause",
@@ -181,6 +257,12 @@ export const messages = defineMessages({
     notScheduled: "Not scheduled",
     lastSuccess: "Last successful backup",
     lastSnapshot: "Last snapshot",
+    skips: "Skipped files",
+    skipsNothing: "None: every file is backed up",
+    skipsVideos: "Video files",
+    skipsFileTypes: "File types: {types}",
+    skipsFolders: "Folders: {folders}",
+    skipsLargerThan: "Files larger than {size}",
     agent: "Backup agent",
     agentDescription: "What the agent in the app's compose file reported when it last checked in.",
     agentLastSeen: "Last seen",

@@ -1,7 +1,19 @@
-import { bigint, boolean, index, integer, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  boolean,
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from "drizzle-orm/pg-core";
 
 /**
- * People who signed in: admins only (ADMIN_EMAILS, ADMIN_GROUPS). The
+ * App users. The operator assigns administrator access. The
  * authentication library reads and writes this table and the ones below;
  * property names follow its field names.
  */
@@ -16,7 +28,7 @@ export const users = pgTable(
     image: text("image"),
     /** Checked again at every sign-in; people who are no longer admins lose their sessions. */
     isAdmin: boolean("is_admin").notNull().default(false),
-    /** Why the person is an admin: email (ADMIN_EMAILS) or group (ADMIN_GROUPS); null when not. */
+    /** Reviewed local assignment or a group check. Legacy email grants never authorize sign-in. */
     adminSource: text("admin_source"),
     lastSignInAt: timestamp("last_sign_in_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -25,10 +37,38 @@ export const users = pgTable(
   () => [],
 );
 
+export type StaffPolicy = {
+  issuer: string;
+  clientId: string;
+  mode: "local" | "groups";
+  source?: "id_token" | "userinfo";
+  maxAgeSeconds: number;
+  directory: string | null;
+};
+export type StaffBinding = { userId: string; subject: string };
+
+export const staffRevisions = pgTable(
+  "staff_revisions",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    previousId: uuid("previous_id"),
+    active: boolean("active").notNull().default(true),
+    policy: jsonb("policy").$type<StaffPolicy>().notNull(),
+    links: jsonb("links").$type<StaffBinding[]>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("staff_active")
+      .on(t.active)
+      .where(sql`${t.active} = true`),
+  ],
+);
+
 export const sessions = pgTable(
   "sessions",
   {
     id: uuid("id").primaryKey().defaultRandom(),
+    staffRevision: uuid("staff_revision"),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
     token: text("token").notNull().unique(),
     ipAddress: text("ip_address"),

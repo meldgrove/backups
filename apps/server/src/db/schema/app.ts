@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { boolean, index, jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
-import type { Retention, Schedule } from "@backups/shared/api/schedule";
+import type { RetentionInput, Schedule } from "@backups/shared/api/schedule";
 import type { RunStats } from "@backups/shared/api/runs";
 import { users } from "./auth";
 
@@ -26,12 +26,13 @@ export const sources = pgTable(
   "sources",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    /** app | google_drive | personio | s3_bucket */
+    /** app | google_drive | personio | s3_bucket | github | hubspot | gmail | notion */
     kind: text("kind").notNull(),
     name: text("name").notNull(),
     enabled: boolean("enabled").notNull().default(true),
     schedule: jsonb("schedule").$type<Schedule>().notNull(),
-    retention: jsonb("retention").$type<Retention>().notNull(),
+    /** Read with `retentionOf`: rows from before `last` and `hourly` existed lack them. */
+    retention: jsonb("retention").$type<RetentionInput>().notNull(),
     config: jsonb("config").$type<Record<string, unknown>>().notNull().default({}),
     secrets: jsonb("secrets").$type<Record<string, string>>().notNull().default({}),
     /** SHA-256 (hex) of an app source's agent token. */
@@ -65,7 +66,7 @@ export const runs = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     kind: text("kind").notNull(),
     sourceId: uuid("source_id").references(() => sources.id, { onDelete: "cascade" }),
-    /** schedule | manual */
+    /** schedule | manual | retry (a scheduled run that a crash interrupted, queued again once) */
     trigger: text("trigger").notNull(),
     /** queued | running | succeeded | warning | failed | cancelled */
     status: text("status").notNull().default("queued"),

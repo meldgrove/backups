@@ -23,9 +23,13 @@ upgrades, automatic updates, and what the app backs up of itself. Every environm
 - **An OpenID Connect provider** for sign-in (Keycloak, Microsoft Entra ID,
   Google, Authentik, …).
 - **An S3-compatible bucket** for the backups ([below](#the-bucket)).
-- **Disk space** in the `data` volume for the local copies of Google Drive,
-  S3 buckets and Personio (as much as they hold) and restic's cache (a few
-  percent of the repository).
+- **Disk space** in the `data` volume for the downloads of a backup run and
+  restic's cache (a few percent of the repository). The local copies of
+  Google Drive, S3 buckets, Personio, GitHub, HubSpot, Gmail and Notion hold
+  no content between runs ([Sources](sources.md#how-large-sources-fit)); more
+  room only means fewer parts in a first backup. A HubSpot backup needs room
+  for one whole export of the CRM while it runs. The volume must keep empty files sparse (ext4,
+  XFS and Btrfs do).
 
 ## What runs
 
@@ -33,13 +37,13 @@ Each [release](https://github.com/meldgrove/backups/releases) publishes the
 image `ghcr.io/meldgrove/backups` for linux/amd64 and linux/arm64, tagged
 with its version (`0.1.0`), its series (`0.1`; from 1.0.0 the major version,
 `1`) and `latest`. A release that needs manual steps starts a new series, so
-the releases within a series install without anyone acting. Every change on
-`main` whose checks pass is published as a preview, tagged `0.1.1-preview.3`
-(three changes after 0.1.0) and `preview`.
+the releases within a series install without anyone acting. After CI passes,
+development images get a version such as `0.1.1-main.3` for one-time manual
+installation. Release candidates use `-rc.N`.
 
 | File                    | Contains                                                                           |
 | ----------------------- | ---------------------------------------------------------------------------------- |
-| `Dockerfile`            | The image, with restic, rclone and pg_dump 18. Its command picks the role.         |
+| `Dockerfile`            | The image, with restic, rclone, git and pg_dump 18. Its command picks the role.    |
 | `compose.yaml`          | A one-off `migrate`, the web app (`web`), the `worker` and the optional `updater`. |
 | `compose.postgres.yaml` | Adds a PostgreSQL 18 container, for servers without a database of their own.       |
 | `compose.coolify.yaml`  | The same as `compose.yaml`, for [Coolify](coolify.md).                             |
@@ -47,8 +51,8 @@ the releases within a series install without anyone acting. Every change on
 - **`web`** serves the interface and receives the agents' uploads (each
   upload runs a restic process in it). Run exactly one `web`: an upload lives
   in its memory.
-- **`worker`** plans the runs, backs up Google Drive, S3 buckets, Personio
-  and the app's own database one at a time, runs the daily upkeep, and
+- **`worker`** plans the runs, backs up Google Drive, S3 buckets, Personio,
+  GitHub, HubSpot, Gmail, Notion and the app's own database one at a time, runs the daily upkeep, and
   sends alerts. Run exactly one `worker`: it ends runs that count as running
   without it, so a second one would end the first one's.
 
@@ -164,7 +168,7 @@ run the commands as root (`sudo -i`).
    `chmod 600 .env`) and set production values: `BACKUPS_VERSION` (a series
    such as `0.1`), `APP_URL`, `DATABASE_URL`, a new `AUTH_SECRET` and a new
    `ENCRYPTION_KEY` (each `openssl rand -base64 32`), the `OIDC_*` values,
-   the admins in `ADMIN_EMAILS` or `ADMIN_GROUPS`, `TZ` (the schedules'
+   `ADMIN_GROUPS` for group mode, `TZ` (the schedules'
    time zone, e.g. `Europe/Berlin`), and `UPDATER_TOKEN`
    (`openssl rand -hex 32`; recommended, see
    [Protect the update service](#protect-the-update-service)). Remove `NODE_ENV=development`,
@@ -175,7 +179,9 @@ run the commands as root (`sudo -i`).
    `DATABASE_URL=postgres://backups:<POSTGRES_PASSWORD>@postgres:5432/backups`.
    Keep a copy of `.env` with the recovery kit: `ENCRYPTION_KEY` opens the
    secrets the database stores.
-5. **Start:** `docker compose up -d --pull always`.
+5. **Start:** `docker compose up -d --pull always`. Then
+   [review and assign the administrators](configuration.md#sign-in-and-admins).
+   Sign-in stays locked until the first mapping is applied, including on upgrade.
 6. **HTTPS:** point the domain's DNS at the server, install Caddy
    (`apt install caddy`), and put this site into `/etc/caddy/Caddyfile`, in
    place of the package's example site `:80` and next to the sites of other
@@ -204,11 +210,38 @@ Under **Settings → Notifications**:
   or is overdue (no success for one and a half intervals), once when it works
   again, and when the daily upkeep fails. **Send test email** checks the
   settings.
+- **Slack:** the same alerts as a message in a channel, or to one member.
+  Admins enter only the **Slack ID**; the server's Slack app posts it
+  ([below](#slack)). **Send test message** checks it. An alert counts as
+  sent when email or Slack delivered it; when neither did, the worker tries
+  again a minute later.
 - **Heartbeat URL:** while every source is fine and the repository is
   ready, the worker calls this URL every 15 minutes. Create a check at a
   monitor (healthchecks.io, Uptime Kuma, Better Stack, …) with a period of
   15 minutes and a grace time of about an hour: it alerts when the calls
   stop, also when this app or its server is down.
+
+### Slack
+
+Once per installation, someone who may add apps to the Slack workspace:
+
+1. At [api.slack.com/apps](https://api.slack.com/apps), **Create New App**
+   → **From scratch**, e.g. named Backup, in the workspace.
+2. **OAuth & Permissions** → **Bot Token Scopes**: add `chat:write`. Then
+   **Install to Workspace**, and copy the **Bot User OAuth Token**
+   (`xoxb-…`).
+3. Set `SLACK_BOT_TOKEN` in the server's private `.env`
+   ([Configuration](configuration.md#alerts)) and run `docker compose up -d`.
+
+Then an admin, under **Settings → Notifications → Slack**, enters the
+**Slack ID**:
+
+- A channel: its ID is at the bottom of the channel's details (`C…`).
+  Invite the app to the channel (`/invite @Backup`); a private channel
+  needs it too.
+- A member, for direct messages from the app: in the menu of their
+  profile, **Copy member ID** (`U…`). The app's **App Home** needs the
+  **Messages Tab** turned on.
 
 ## The daily upkeep
 
@@ -219,6 +252,24 @@ removes data no snapshot needs (`restic prune`), checks the repository's
 structure (on Sundays it also reads and verifies a random 5% of the
 data), measures its size, and reads the bucket's protection
 settings again. A failed upkeep sends an alert.
+
+Two safeguards protect against a storage that leaves files out of its
+listing for a while (prune removes the data of every snapshot it does not
+see):
+
+- **Before removing anything**, the upkeep compares the bucket's listing
+  with the snapshots it knows of: the ones it listed before its last prune
+  and the ones backups saved since, less the ones it forgot. It compares
+  before the retention and again right before prune. While a snapshot is
+  missing, it skips prune (and the retention, when it is missing before it)
+  and fails with the snapshot's ID. A snapshot missing for more than 7 days
+  no longer holds prune back (it was most likely removed outside the app);
+  the upkeep then warns.
+- **When the check finds pack files missing**, the upkeep looks for their
+  earlier versions in the bucket (versioning, kept by Object Lock and the
+  lifecycle rule), puts back each version whose content matches the pack's
+  name (its SHA-256), and checks again. The run ends with a warning that
+  names how many it put back.
 
 ## Settings from the command line
 
@@ -235,25 +286,25 @@ docker compose run --rm -T migrate cli settings list
 In a running container, such as a terminal on Coolify, the command is just
 `cli …` (`docker compose exec web cli settings list`).
 
-| Command                                                | What it does                                                                                                        |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
-| `cli settings list [--json]`                           | Each setting and each source (with its ID): `set`, `not set` or `incomplete`, with hints such as `secret key …a1b2` |
-| `cli settings show <name> [--id <id>]`                 | The setting as JSON, as the page reads it: secrets only as hints. `sources` without `--id`: every source            |
-| `cli settings apply <name> [--id <id>]`                | Saves the JSON body on stdin, as the page's **Save** does; prints what `show` prints                                |
-| `cli settings remove sources --id <id>`                | Deletes a source; its snapshots stay. `--snapshots forget`: the next upkeep forgets them                            |
-| `cli settings test <name> [--id <id>]`                 | What the page's test button does                                                                                    |
-| `cli settings test notifications --email\|--heartbeat` | Sends a test email to the recipients, or calls the heartbeat URL                                                    |
-| `cli target initialize`                                | **Create repository**: `restic init` with a new password                                                            |
-| `cli target connect`                                   | **Connect to an existing repository** with the password in the body `{"password": "…"}`                             |
-| `cli target recovery-kit`                              | **Download recovery kit**, into a new private file (below): never onto a terminal                                   |
-| `cli target confirm-recovery-kit`                      | **I stored the recovery kit**                                                                                       |
-| `cli sources run <id>`                                 | **Back up now**                                                                                                     |
-| `cli tokens create agent --source <id>`                | **New token** of an app source: prints only the token                                                               |
-| `cli help`                                             | The commands and the setting names                                                                                  |
+| Command                                                         | What it does                                                                                                        |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `cli settings list [--json]`                                    | Each setting and each source (with its ID): `set`, `not set` or `incomplete`, with hints such as `secret key …a1b2` |
+| `cli settings show <name> [--id <id>]`                          | The setting as JSON, as the page reads it: secrets only as hints. `sources` without `--id`: every source            |
+| `cli settings apply <name> [--id <id>]`                         | Saves the JSON body on stdin, as the page's **Save** does; prints what `show` prints                                |
+| `cli settings remove sources --id <id>`                         | Deletes a source; its snapshots stay. `--snapshots forget`: the next upkeep forgets them                            |
+| `cli settings test <name> [--id <id>]`                          | What the page's test button does                                                                                    |
+| `cli settings test notifications --email\|--slack\|--heartbeat` | Sends a test email to the recipients or a test message to the Slack ID, or calls the heartbeat URL                  |
+| `cli target initialize`                                         | **Create repository**: `restic init` with a new password                                                            |
+| `cli target connect`                                            | **Connect to an existing repository** with the password in the body `{"password": "…"}`                             |
+| `cli target recovery-kit`                                       | **Download recovery kit**, into a new private file (below): never onto a terminal                                   |
+| `cli target confirm-recovery-kit`                               | **I stored the recovery kit**                                                                                       |
+| `cli sources run <id>`                                          | **Back up now**                                                                                                     |
+| `cli tokens create agent --source <id>`                         | **New token** of an app source: prints only the token                                                               |
+| `cli help`                                                      | The commands and the setting names                                                                                  |
 
 - The setting names: `target` (the bucket and its keys), `maintenance` (the
   time of the daily upkeep), `sources` (a list: one entry per source) and
-  `notifications` (alert emails and the heartbeat URL).
+  `notifications` (alert emails, the Slack ID and the heartbeat URL).
 - Secrets go only in the body on stdin, never in an argument (arguments show
   in `ps` and the shell history). Nothing prints a saved secret, except the
   recovery kit and a new agent token, which exist to be handed over.
@@ -304,8 +355,9 @@ store the kit offline and delete the file, and
 `none`). The heartbeat URL's path authorizes the pings, so it is a secret as
 on the page: `show` prints only its server as `heartbeatUrlHint`, a body
 without `heartbeatUrl` keeps the saved one, and `"heartbeatUrl": ""` turns the
-heartbeat off. Then `cli settings test notifications --email` and
-`--heartbeat`.
+heartbeat off. `slackId` is a Slack channel or member ID ([Slack](#slack)):
+`""` turns Slack alerts off, and a body without it keeps the saved one.
+Then `cli settings test notifications --email`, `--slack` and `--heartbeat`.
 
 ```json
 {
@@ -320,6 +372,7 @@ heartbeat off. Then `cli settings test notifications --email` and
     "recipients": ["it@example.org"]
   },
   "heartbeatUrl": "https://hc-ping.com/<check>",
+  "slackId": "C0123456789",
   "notifyRecovery": true
 }
 ```
@@ -371,20 +424,56 @@ uptime check on `<APP_URL>/-/readyz` too, if you have one.
    button install it (**Install anyway…**).
 
 The `migrate` service applies database migrations before `web` and `worker`
-start. An upload that runs during the restart fails and runs again at its
-next time; start it by hand with **Back up now**.
+start. With the new Compose files, both processes have a minute to stop.
+An orderly stop queues interrupted runs again, including manual backups.
+Agents resend from the beginning. Large downloads can resume at the last
+saved part. After a crash, scheduled runs retry once and other interrupted
+runs fail ([restart behavior](architecture.md#restarts-and-deploys)).
+
+### Upgrading an existing installation
+
+Stop scheduling changes and wait for queued and running jobs to finish.
+Stop the old web and worker processes before starting new ones. Keep a
+tested, isolated copy of the database, `/data` volume, configuration and
+encryption key. Keep the same repository and source IDs. Restore the
+database and volume together for rollback. Never start the old app
+against sparse outlines created by the new version.
+
+Use the [reviewed administrator mapping](configuration.md#sign-in-and-admins)
+before sign-in. Existing [agents](sources.md#meldgrove-apps) can keep their
+tokens. Verify each source, schedule, retention policy and snapshot history.
+Test a restore from an earlier snapshot and a new one before enabling
+automatic updates.
 
 ## Automatic updates
 
 The `updater` service ([meldgrove/updater](https://github.com/meldgrove/updater))
-keeps the app current, in one of two channels:
+checks for new releases.
 
-- **Stable** (default): releases. A release in the running series installs
-  automatically once it has been out for three days (`UPDATE_COOLDOWN`). A
-  release with upgrade steps starts a new series: the app shows it, but it
-  never installs on its own.
-- **Preview**: every change on `main` as soon as its checks pass, before it
-  is released. Previews install within the hour.
+Only **Stable** supports automatic installation. With a compatible updater
+and a refreshed host setup, administrators can confirm a single **Unstable**
+release candidate or the checked build of the current **main** commit.
+Both may contain untested features. The confirmation pins the version
+and image digest. Neither changes automatic updates. An unavailable build
+or unsupported host cannot be selected. Keep automation off if required.
+Never downgrade a migrated database.
+
+Set `UPDATER_VERSION` in the Compose environment to select the updater
+image tag. Both Compose files keep the previous default (`0.2`) when
+unset. That default alone does not guarantee support for one-time builds.
+Keep installs off until the updater and the Linux host setup both verify
+the selected digest. Run the host setup again from the selected updater
+image. A platform hook that follows a tag cannot install one-time builds.
+
+On older installations, switch
+Preview to Stable and disable external hooks that follow development
+images. The old `preview` tag stays frozen. Before changing versions,
+check the upgrade steps and database compatibility. Do not downgrade
+a migrated database.
+
+A Stable release in the installed series installs after three days by
+default (`UPDATE_COOLDOWN`). Releases that need upgrade steps start a
+new series and wait for an operator.
 
 Set `UPDATE_WINDOW` (such as `05:30-07:00`, in the time zone `TZ`) outside
 all backup times and the daily upkeep: an update restarts `web` and
@@ -392,7 +481,7 @@ all backup times and the daily upkeep: an update restarts `web` and
 apps have update windows of their own: each app's backup should finish
 before its app's `UPDATE_WINDOW`, because automatic updates run the app's
 migrations without anyone present ([Sources](sources.md#meldgrove-apps)).
-Admins see an update icon in the header and choose the channel under
+Admins see an update icon in the header and check the settings under
 **Settings → Updates**.
 
 ### Setup on the server
@@ -415,7 +504,7 @@ installation; `sh updater-setup.sh remove` switches it off.
 
 ### Protect the update service
 
-The updater's API installs versions and switches the channel. With
+The updater’s API installs versions and selects Stable. With
 `UPDATER_TOKEN` set in `.env`, `compose.yaml` gives the same token to the
 app and to the updater, and the updater takes only requests that carry it.
 Without it, everything works as before, but anything on the app's Compose
@@ -454,10 +543,13 @@ copied) is on its page in the app.
 - Serve the app over HTTPS only. Agents send their token and the backups
   over this connection.
 - Keep the admins few: they can download every backup, including the HR
-  data from Personio. Every download is in the audit log.
+  data from Personio, the CRM from HubSpot and the mail from Gmail. Every
+  download is in the audit log.
 - Keep the recovery kit and a copy of `.env` offline, apart from the server.
 - Use a bucket in a project of its own, with Object Lock
   ([The bucket](#the-bucket)).
-- Use read-only access for the sources: the service account's Drive scope
-  is `drive.readonly`; Personio credentials and the keys of S3 bucket
-  sources need only read permissions.
+- Use read-only access for the sources: the service account's scopes are
+  `drive.readonly` and `gmail.readonly`; Personio credentials, the keys of
+  S3 bucket sources and GitHub tokens need only read permissions; HubSpot's
+  service key has only read scopes; the Notion integration needs only Read
+  content.

@@ -9,8 +9,12 @@ app server(s)                                   Meldgrove Backups
 │ backup-agent ────────────┼── HTTPS (out) ────►│        restic backup ────┼──► S3 bucket
 └──────────────────────────┘                    │ worker: schedules        │    (restic repository:
 Google Drive ◄── rclone (read-only) ────────────┤  Drive, S3, Personio,    │     encrypted, deduplicated,
-S3 bucket ◄───── rclone (read-only) ────────────┤  self, upkeep, alerts    │     Object Lock)
-Personio API ◄── fetch (read-only) ─────────────┤                          │
+S3 bucket ◄───── rclone (read-only) ────────────┤  GitHub, HubSpot, Gmail, │     Object Lock)
+Personio API ◄── fetch (read-only) ─────────────┤  Notion, self, upkeep,   │
+GitHub ◄──────── git (read-only) ───────────────┤  alerts                  │
+HubSpot API ◄─── fetch (read-only) ─────────────┤                          │
+Gmail API ◄───── fetch (read-only) ─────────────┤                          │
+Notion API ◄──── fetch (read-only) ─────────────┤                          │
                                                 └─ PostgreSQL ─────────────┘
 ```
 
@@ -19,7 +23,7 @@ Personio API ◄── fetch (read-only) ─────────────
 Everything goes into one restic repository in the target bucket. Each
 source's snapshots carry the tag `source:<source id>` (this app's own
 database: `source:self`) and the host `meldgrove-backups`; retention groups
-snapshots by tag. restic encrypts (AES-256), deduplicates (content-defined
+snapshots by tag, including those from previous hosts. restic encrypts (AES-256), deduplicates (content-defined
 chunks, also across sources), compresses, and checks the repository.
 
 restic runs as a child process with the repository in its environment
@@ -40,14 +44,75 @@ summary.
   passed gets a queued run (unless one is queued or running); its next time
   comes from its schedule (a cron expression in `TZ`). The daily upkeep
   queues `self` and `maintenance`.
-- **Executing** (worker, one at a time): Google Drive, S3 bucket and
-  Personio backups, `self`, and the upkeep. The upkeep starts only while no
-  backup runs.
+- **Executing** (worker, one at a time): Google Drive, S3 bucket,
+  Personio, GitHub, HubSpot, Gmail and Notion backups, `self`, and the
+  upkeep. The upkeep starts only while no backup runs.
 - **App sources** wait for their agent. A queued run nobody picks up within
   2 hours fails.
 - **Cancelling** a queued run ends it at once; a running one stops within
   seconds (its process checks).
-- A process that restarts marks the runs it was running as failed.
+- **Restarts** ([below](#restarts-and-deploys)): a run that a deploy
+  stopped is queued again, each time; a scheduled run that a crash
+  interrupted, once.
+
+## Restarts and deploys
+
+A deploy can restart `web` and `worker` at any time, also in the middle of a
+backup, and deploys can follow each other closely, so a deploy must never
+fail a backup. `endInterruptedRuns` (`runs/service.ts`) ends the runs a
+restart interrupted; a run an admin asked to cancel ends as cancelled. The
+others depend on how the run lost its process (`Interruption`):
+
+- **`stopped`**: its process stopped it for a restart (`web` or `worker` got
+  `SIGTERM`, or the agent was stopped). The run did not cause that: it goes
+  back into the queue with its trigger as it was, a new `queuedAt` and a
+  line in its log, however often that happens, also a `manual` one.
+- **`lost`**: its process ended without stopping it (a crash, `SIGKILL`), or
+  the agent restarted during its upload. The run may be the cause and would
+  end its process again and again: a run with the trigger `schedule` goes
+  back into the queue once, with the trigger `retry`; any other run
+  (`manual`, or a `retry` interrupted again) fails.
+
+restic's deduplication keeps the next try cheap: it stores only what the
+earlier one did not, and an outline (below) goes on from its last saved
+part.
+
+- **The worker** stops on `SIGTERM`: the run it executes stops (restic gets
+  `SIGINT`, saves no snapshot and removes its locks) and is queued again
+  (`executeRun` with the worker's stop signal, `stopped`); the worker claims
+  nothing more. When it starts, `failInterruptedRuns(db, "restart")` ends
+  what a process that ended without stopping (a crash, `SIGKILL`) left
+  running (`lost`). Before each claim, `failInterruptedRuns(db, "lost_end")` fails a
+  run whose end the database did not take: that is no restart.
+- **`web`** stops on `SIGTERM`: uploads that completed get 20 seconds to
+  save their snapshot, the others stop and their runs are queued again
+  (`abortAllUploads`, `stopped`); a stopping process hands out no job. When
+  it starts, `failOrphanedUploads` ends the uploads a process left running
+  (`lost`).
+  The agent then gets `410` for its next part, goes back to polling, and the
+  next poll hands out the same job (same id) again.
+- **The agent:** an agent that is stopped during its upload (an update)
+  reports `fail` with "The agent was stopped" (`AGENT_STOPPED_MESSAGE`):
+  `stopped`. One that was killed polls while its upload is open: `lost`.
+  Both end the upload; a run queued again is handed out by the next poll.
+  Any other `fail` of the agent fails the run.
+- **The upkeep** stays sound: a queued `maintenance` still waits until no
+  backup runs, and `queueUpkeep` queues no second one while one is queued
+  again. An interrupted `restic prune` leaves the repository consistent; the
+  next one finishes the work. Prune waits while the bucket's listing leaves
+  out a snapshot the upkeep knows of (`worker/listed-snapshots.ts`), and
+  pack files the check finds missing are put back from the bucket's earlier
+  versions (`target/objects.ts`); see [deployment](deployment.md#the-daily-upkeep).
+
+`compose.yaml` gives `web` and `worker` a minute to stop
+(`stop_grace_period`), so restic can remove its locks before Docker kills
+the process. A lock that no restic holds any more (after a kill, or a lock
+file the bucket left out of its listing for days) would hold back the next
+runs: backups wait for a lock up to 30 minutes, the upkeep up to 2 hours.
+So before each of its runs, the worker removes stale locks (`restic
+unlock`: locks older than 30 minutes, which restic renews every 5, or of a
+process of its host that ended) and notes it in the run's log; live locks
+stay. By hand, `restic unlock` with the recovery kit's values does the same.
 
 ## App sources: the agent protocol
 
@@ -71,25 +136,171 @@ backup.tar` and keeps an upload session in memory.
    that the agent could not produce the stream. No part or progress for 60
    minutes ends the upload.
 
-## Google Drive, S3 buckets and Personio
+## Google Drive, S3 buckets, Personio, GitHub, HubSpot, Gmail and Notion
 
-Each is copied into `DATA_DIR/staging/<source id>` and then backed up with
-`restic backup <folder>`. The copy stays between runs, so each run fetches
-only what changed.
+Each is backed up through an outline (`sources/outline.ts`): the copy in
+`DATA_DIR/staging/<source id>` holds every file of the last snapshot with
+its size and time but without content (sparse), and the manifest in
+`DATA_DIR/outline/<source id>` lists them with their version (size and
+time, or a hash) and the snapshot they are in (the parent). A source lists
+what it holds (`list`, given each file of the parent with its version) and
+downloads what it is given (`fetch`); the outline does the rest (and calls
+the source's `close` when the backup ends):
+
+1. **Plan:** files and folders the source's settings skip (`skip`, from
+   `sources/skip.ts`: by type, a folder above them, or size) are left out of
+   the listing, kept files too; listed files that are new, changed (another
+   version) or not as the manifest says on disk are downloaded; files
+   neither listed nor kept (`keep`: their listing failed) leave the copy.
+2. **Parts:** the downloads, sorted by path (or in the listing's order:
+   `keepOrder`), are split into parts of half the free space (at least
+   1 GB, at most 50,000 files). A changed file's empty version is
+   removed first, so a file there after the download holds its new content;
+   when a download fails, the empty version comes back and the snapshot
+   keeps the earlier version.
+3. **Snapshot:** `restic backup --parent <parent> --ignore-inode
+--ignore-ctime --verbose --json`: restic takes each file whose size and
+   time match the parent from it without reading. Times are whole seconds
+   (Node sets fractions inexactly; restic compares to the nanosecond). A
+   download with the size and time of the parent's version (changed within
+   the same second) gets one second more, or restic would keep that
+   version. Without a parent (a new outline), every file holds its content
+   and `--force` reads them all: restic would otherwise pick a parent of its
+   own. Every snapshot gets the tag `partial:<source id>` first.
+4. **Check:** restic reports each file it read (`verbose_status` new or
+   modified). A file read that the run did not download holds no content:
+   the run forgets the snapshot, starts a new outline (the next run
+   downloads everything) and fails. Files restic could not read (its JSON
+   errors on stderr, exit code 3) leave the manifest: the snapshot does not
+   hold them. Only then does the last part's snapshot become the source's
+   (`restic tag`, which saves it under a new ID), and the run forgets the
+   partial ones; a snapshot a restart or a failed check left behind is
+   forgotten with them by the next run.
+5. **Empty:** the manifest takes the downloaded files with the new parent
+   (written under a temporary name, then renamed), and they are emptied:
+   truncated to 0, then to their size, and their time set again.
+
+An entry enters the manifest only once a snapshot holds its file, and the
+manifest keeps every file of the parent until a checked snapshot replaces
+it: the download of a file the parent holds with the same size and time
+needs that entry for its extra second. A manifest that cannot be read, another target or data
+folder, or a parent no longer in the repository start a new outline (the
+copy is emptied and everything downloaded). A copy from before outlines (no
+manifest) is taken over: files whose size and time (to the millisecond,
+rclone's own test) match the listing are backed up as they are, not
+downloaded again.
 
 - **Google Drive:** rclone with a remote defined in its environment
   (`RCLONE_CONFIG_GDRIVE_*`: service account key, `impersonate`, scope
-  `drive.readonly`, shared drive or root folder, export formats), `rclone
-sync` per shared drive or folder. Errors about single files become
-  warnings; any other error fails the run before restic runs.
+  `drive.readonly`, shared drive or root folder, export formats). `rclone
+lsjson -R` per shared drive or folder lists it (all shared drives: `rclone
+backend drives` lists the user's drives first; Google Docs have no size
+  before their export; their time tells their changes); `rclone copy
+--files-from0 --no-check-dest` downloads a part (`sources/rclone.ts`).
+  rclone lists control characters in names as their pictures (␊ for a line
+  break) but writes them as they are: the outline uses the local names
+  (`localName`), the download list rclone's (`remoteName`).
+  Errors about single files become warnings; any other error fails the run
+  before restic runs.
 - **S3 bucket:** `sources/s3-bucket.ts`, rclone with a remote defined in
   its environment (`RCLONE_CONFIG_S3SOURCE_*`: provider `Other`, endpoint,
-  region, the key), `rclone sync` of the bucket or one folder in it, with
-  the server's upload time as modification time (no extra request per
-  object). The same rules for errors as Google Drive.
+  region, the key), listing and downloading as for Google Drive, with the
+  server's upload time as modification time (no extra request per object).
 - **Personio:** `sources/personio.ts`, with the v2 token (which v1
   endpoints accept; the v1 token as a fallback), at most about seven
-  requests per second, retries on 429 and 5xx.
+  requests per second, retries on 429 and 5xx. The lists (people,
+  attributes, each person's documents) are read while listing and saved as
+  files whose version is their hash; documents are downloaded by ID. A
+  person whose list failed keeps their folder as it is.
+- **GitHub:** `sources/github.ts`, git as a child process with the token
+  only in its environment: `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0`
+  set `http.https://github.com/.extraheader` to a Basic header
+  (`x-access-token` and the token), with `GIT_CONFIG_NOSYSTEM`, no global
+  config, `GIT_TERMINAL_PROMPT=0`, `GIT_ALLOW_PROTOCOL=https`, a `HOME`
+  under `DATA_DIR`, and nothing else of the app's environment. For an
+  organization, the REST API (`/orgs/<name>/repos`, 100 a page) lists the
+  repositories first and leaves out the archived ones; its sizes spare a
+  question per repository. `git
+ls-remote` per repository and wiki (six at a time) lists the refs; an
+  item's version is the SHA-256 of its sorted ref lines, without the merge
+  refs of pull requests. The REST API (`GET /repos/{owner}/{repo}`, its
+  `size`) gives sizes for planning parts; without it, 50 MB is assumed. A
+  download is `git clone --mirror` into `DATA_DIR/outline/<source id>/git`,
+  then `git bundle create … --all` under a temporary name in the copy,
+  renamed into place; the clone is removed, also on failure. A missing
+  wiki ("not found") is no wiki; a repository that cannot be listed is
+  kept, and the run fails when none can be listed.
+- **HubSpot:** `sources/hubspot.ts`, with a service key (or a legacy
+  private app's token), at most three requests at a time and about nine a
+  second; a 429 holds back every request, also those already waiting
+  (`Retry-After`, else 10 seconds), the daily limit and a refused token
+  fail the run. `list` reads the whole account: each object's property
+  names (also the sensitive tiers; a tier whose values the key may not
+  read is a warning), its IDs (CRM v3 list, in pages of 100), its records
+  (batch read, 100 per request, every property), the association types and
+  labels of each pair, and the associations of the record types (v4 batch
+  read, 1,000 per request; a record with more pages is asked for again
+  with its cursor). A batch answer must account for every ID (a record, or
+  an `OBJECT_NOT_FOUND` error naming it); anything else fails that object
+  or pair, whose files are then kept. Records are written, sorted by ID, into files of the spool
+  (`DATA_DIR/outline/<source id>/spool`, beside the copy) of at most 5,000
+  lines; a file ends after a line whose ID's hash is a multiple of 2,000
+  (and at least 1,000 lines), so that a record added or deleted changes
+  one file. Each file's version is its SHA-256. `fetch` moves the files
+  asked for into the copy (a rename; a copy under a temporary name across
+  file systems), `close` removes the spool. The IDs are kept as numbers (8
+  bytes each); only a few batches of records are in memory at once, and
+  the associations of one batch, handed on as soon as the records before
+  them are complete. An
+  object HubSpot refuses (403) is an error line, and its folders are kept.
+- **Gmail:** `sources/gmail.ts`, the Gmail API with a token per user: the
+  OAuth 2.0 JWT bearer grant, an assertion signed (RS256, `node:crypto`)
+  with the service account's key, `sub` the user and the scope
+  `gmail.readonly`; a token is kept until 5 minutes before it expires. Per
+  user, `messages.list` (500 a page, without spam and trash) lists the
+  messages, and `labels.list` with `messages.list` per label gives
+  `labels.json` (sorted, its version is its hash). A message's ID is its
+  version (messages never change); a list page that is not complete (no
+  messages while its estimate is not 0, a message without a valid ID, a
+  bad `nextPageToken`) fails that mailbox's listing. The listing takes
+  each mailbox's `labels.json` first, then the messages taking turns
+  between the mailboxes (the first of each, then the second, …), and the
+  outline keeps that order in its parts (`keepOrder`), so every part
+  downloads from all mailboxes at once. Messages are downloaded with
+  `format=raw`, at most 90 a minute per user (Gmail's quota: 6,000 units a
+  minute per user, 60 per download), 2 at a time per user and at most 8
+  in flight in all (a place is taken once the user's pace allows, and held
+  until the message is saved or discarded), checked to be non-empty
+  base64url, and saved with the time Gmail received them. 5xx are retried;
+  a rate limit (429, or 403 with a rate-limit reason) makes every request
+  of that user wait (`Retry-After`, if given), also after the last try. A
+  failure of the whole source stops the part's other downloads, also those
+  waiting for a place. A mailbox whose listing failed keeps its folder
+  (also when Google refuses the service account for that user); a refusal
+  of the key, or of every user, fails the run.
+- **Notion:** `sources/notion.ts`, with `Notion-Version: 2026-12-01`, at
+  most about three requests per second, retries on 429 (as `Retry-After`
+  says) and 5xx. Search lists pages and data sources, but not every page:
+  each data source's rows are queried, and child pages and databases are
+  found in blocks. A list that says it goes on without a new cursor fails
+  (search: the run); a query that stops at Notion's 10,000 rows is an
+  error. A page's version (of its `page.json`) is its `last_edited_time`,
+  the list of its files with theirs (their place in Notion's storage,
+  without the signature), and its child pages and databases: when the
+  parent holds that edit time, the page is listed from the version alone,
+  without a request; a file whose download failed is listed again, and its
+  children are asked for again. A changed page is read while listing
+  (`GET /v1/pages`, properties Notion cut off at 25 values in full, the
+  rollups over them to their final result, its blocks recursively) into a spool beside the copy, which `fetch` moves
+  into the copy and `close` removes; an edit time less than three minutes
+  old (Notion rounds them to the minute) is marked, so the next run reads
+  the page again. A data source's version is the hash of its content
+  without signed addresses. `fetch` asks for each file's block or page
+  again for a fresh address, and downloads it without the token and
+  without a trace span. Pages of the parent that nothing else lists are
+  asked for by ID (404: gone). A page that cannot be read completely, or a
+  data source whose rows cannot all be listed, keeps its folder (also its
+  columns).
 
 ## The target
 
@@ -107,16 +318,22 @@ download.
 ## Alerts
 
 The worker compares each source's status with the last alert it sent
-(`sources.alert_state`): a new problem (failed, overdue) sends one email,
-the way back to OK another. The heartbeat URL is called every 15 minutes
-while there is no problem and the repository is ready.
+(`sources.alert_state`): a new problem (failed, overdue) sends one email
+and one Slack message (`alerts/slack.ts`, `chat.postMessage` with
+`SLACK_BOT_TOKEN` to the saved Slack ID), the way back to OK another. An
+alert counts as sent when one of them delivered it. The heartbeat URL is
+called every 15 minutes while there is no problem and the repository is
+ready.
 
 ## Access
 
-Only admins sign in (Better Auth, generic OpenID Connect; `auth/sign-in.ts`
-checks `ADMIN_EMAILS` and `ADMIN_GROUPS` at every sign-in and keeps none of
-the provider's tokens). Every `/api/v1` route requires an admin; changes need
-the app's own `Origin`. Changes and downloads are in the audit log.
+Only assigned administrators sign in through OpenID Connect. Better Auth
+verifies the ID token. `auth/sign-in.ts` checks the issuer, subject, age
+and group policy against the [reviewed mapping](configuration.md#sign-in-and-admins).
+The callback and session belong to one mapping revision. Changes through
+`cli staff` revoke the old revision. Provider tokens are never saved.
+Every `/api/v1` route requires an admin. Changes need the app's own
+`Origin`. Changes and downloads are in the audit log.
 
 ## The operator command
 

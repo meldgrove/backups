@@ -1,8 +1,6 @@
-# Publishes each commit on main that passed CI as a preview
-# (X.Y.Z-preview.N and the tag preview), for installations on the Preview
-# update channel. The jobs are the release workflow that every Meldgrove
-# repository shares (https://github.com/meldgrove/.github#previews); this
-# file holds the trigger and this repository's values, as release.yml does.
+# Publish CI-tested commits as X.Y.Z-main.N for one-time manual installs.
+# Keep the existing workflow name and concurrency group across the change.
+# The shared workflow leaves the old preview tag frozen.
 
 name: Preview
 
@@ -19,25 +17,26 @@ jobs:
   preview:
     # Pushes to main only; CI also runs for pull requests.
     if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
-    # One preview at a time; each publishes the newest commit that passed CI.
+    # One build at a time. Each publishes the newest commit that passed CI.
     # On the job, not the workflow: a failed CI run, which skips the job,
-    # must not replace a waiting preview.
+    # must not replace a waiting build.
     concurrency:
       group: preview
       cancel-in-progress: false
     permissions:
       actions: read # find the CI run of the commit
-      contents: write # requested by the shared jobs; a preview pushes nothing
+      contents: write # requested by the shared jobs; a development build pushes no Git tag
       pull-requests: read
       packages: write # push the image
       id-token: write # sign the attestation
       attestations: write
       artifact-metadata: write
-    uses: meldgrove/.github/.github/workflows/release.yml@b021c4298d70e4fdcdfbd4f46563de9bf72c8be3 # v1.1.2
+    uses: meldgrove/.github/.github/workflows/release.yml@b8fafd1800cfde0134444b8dbaeb9974ea06221b
     with:
       preview: true
       revision: ${{ github.event.workflow_run.head_sha }}
       image: ghcr.io/meldgrove/backups
+      license: AGPL-3.0-only
       upgrade_doc: docs/deployment.md#upgrades
       title: Meldgrove Backups
-      description: "Self-hosted backups of what an organization cannot lose: every Meldgrove app (through its backup agent), Google Drive and Personio, encrypted and deduplicated with restic into S3-compatible storage such as Hetzner Object Storage. Dashboard, schedules, retention, alerts and a recovery kit."
+      description: "Self-hosted backups of what an organization cannot lose: every Meldgrove app (through its backup agent), Google Drive, Gmail, Personio, S3 buckets, GitHub, HubSpot and Notion, encrypted and deduplicated with restic into S3-compatible storage such as Hetzner Object Storage. Dashboard, schedules, retention, alerts and a recovery kit."

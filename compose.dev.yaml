@@ -3,8 +3,8 @@
 #   docker compose -f compose.dev.yaml up -d
 # Keycloak: http://localhost:8114 (admin / admin), realm "backups", test
 # users with the password "backups-dev":
-#   ada@example.org    admin (ADMIN_EMAILS in .env.example)
-#   grace@example.org  group /backup-admins (ADMIN_GROUPS in .env.example)
+#   ada@example.org    unassigned
+#   grace@example.org  group /backup-admins, mapped by dev/staff.json
 #   rita@example.org   no admin: refused at sign-in
 # S3 (RustFS): endpoint http://localhost:9114, console http://localhost:9115
 # (backups / backups-dev-secret); the bucket "backups" with Object Lock exists

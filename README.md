@@ -1,7 +1,8 @@
 # Meldgrove Backups
 
 Self-hosted backups of what an organization cannot lose: the database and
-files of every Meldgrove app, Google Drive, Personio, and S3 buckets,
+files of every Meldgrove app, Google Drive, Personio, S3 buckets, GitHub,
+HubSpot, Gmail and Notion,
 encrypted and deduplicated into one repository in S3-compatible storage such
 as Hetzner Object Storage.
 
@@ -12,14 +13,30 @@ as Hetzner Object Storage.
   [backup agent](https://github.com/meldgrove/backup-agent), a small
   sidecar in each app's compose file: it streams a `pg_dump` and the app's
   volumes on request, connects out over HTTPS, and opens no port.
-- **Google Drive** (Google Workspace): a shared drive or folders, through a
+- **Google Drive** (Google Workspace): folders, one shared drive or all shared
+  drives of a user through a
   service account with domain-wide delegation and read-only access. Google
   Docs, Sheets and Slides are saved as Office files.
 - **Personio:** every person with every attribute the API credential may
   read (JSON and CSV), and each person's documents.
 - **S3 buckets:** the objects of an S3-compatible bucket, or of one folder
-  in it, through a read-only key; for example the files Meldgrove Library
-  keeps in a bucket.
+  in it, through a read-only key; for example the uploads an app keeps in a
+  bucket.
+- **GitHub:** every active (not archived) repository of an organization,
+  or selected repositories, with every branch, tag and pull request, and
+  their wikis, as git bundles, through a read-only token.
+- **HubSpot:** the CRM's contacts, companies, deals, tickets and
+  activities with every property, their associations, the owners and the
+  pipelines, through a service key with read scopes.
+- **Gmail** (Google Workspace): the mailboxes of selected users, each
+  message as an `.eml` file with the mailbox's labels, through a service
+  account with domain-wide delegation and read-only access.
+- **Notion:** the pages and databases of the teamspaces an integration is
+  connected to, with their blocks, properties and the files Notion hosts;
+  each run reads only the pages that changed.
+- **Skip files:** Google Drive and S3 bucket sources can leave out video
+  files, other file types, folders and files over a size; Notion sources,
+  uploaded videos and other file types.
 - **restic does the work:** encryption, deduplication, compression,
   snapshots, retention per source and integrity checks. One schedule and
   one retention per source; a daily upkeep.
@@ -27,16 +44,17 @@ as Hetzner Object Storage.
   keys and the repository password, so the plain restic command line
   restores everything even when this app is gone. In the app, each snapshot
   downloads as a tar or zip file.
-- **Alerts** by email when a backup fails or is overdue, and a heartbeat URL
+- **Alerts** by email and in Slack when a backup fails or is overdue, and a heartbeat URL
   for an outside monitor, which raises the alarm when the app itself stops.
-- **Admins only:** sign-in with any OpenID Connect provider, for the
-  addresses in `ADMIN_EMAILS` or the groups in `ADMIN_GROUPS`. An audit log
-  records every change and download.
+- **Admins only:** OpenID Connect sign-in requires a
+  [reviewed assignment](docs/configuration.md#sign-in-and-admins).
+  An audit log records every change and download.
 - **Settings from the command line:** `cli settings` sets the target, the
   sources and the alerts on the server, without a browser, with the same
   checks as the pages.
 
-Hono server, React web app, PostgreSQL, restic, rclone, one Docker image.
+Hono server, React web app, PostgreSQL, restic, rclone, git, one Docker image; the
+backup agent is a Go program with an image of its own.
 
 ## Documentation
 
@@ -45,24 +63,19 @@ Hono server, React web app, PostgreSQL, restic, rclone, one Docker image.
   line, upgrades, automatic updates.
 - [Coolify](docs/coolify.md): running it on Coolify instead.
 - [Sources](docs/sources.md): connecting Meldgrove apps, Google Drive,
-  Personio and S3 buckets.
+  Personio, S3 buckets, GitHub, HubSpot, Gmail and Notion.
 - [Restore](docs/restore.md): getting data back, with or without the app.
+- [Hub and CRM recovery drill](docs/recovery-drill.md) and operator checklist.
 - [Configuration](docs/configuration.md): every environment variable.
 - [Architecture](docs/architecture.md): how it works inside.
 - [Contributing](CONTRIBUTING.md): development setup, checks, releases.
 
 ## Quick start (development)
 
-```sh
-docker compose -f compose.dev.yaml up -d   # PostgreSQL 18, Keycloak, S3 storage, Mailpit
-cp .env.example .env.local
-npm ci
-npm run dev
-```
-
-The development server needs `restic` on the `PATH` (and `rclone` for Google
-Drive and S3 buckets). Open http://localhost:5173 and sign in as
-`ada@example.org` (password `backups-dev`). Set the target under
+Follow the [development setup](CONTRIBUTING.md#development-setup) to
+start the services, migrate the database and review the staff mapping.
+Sign in as `grace@example.org` after applying the reviewed mapping.
+Set the target under
 **Settings → Target** with the values in `.env.example`, create the
 repository, then add a source.
 
@@ -70,4 +83,5 @@ repository, then add a source.
 
 Copyright 2026 Meldgrove
 
-Licensed under the [Apache License 2.0](LICENSE).
+Licensed under the [GNU Affero General Public License, version 3 only](LICENSE)
+(`AGPL-3.0-only`). See [third-party notices](THIRD_PARTY_NOTICES).

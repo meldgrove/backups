@@ -2,7 +2,7 @@ import type { Dashboard } from "@backups/shared/api/dashboard";
 import { DEFAULT_NOTIFICATIONS, type Notifications } from "@backups/shared/api/notifications";
 import type { Run } from "@backups/shared/api/runs";
 import { DEFAULT_RETENTION, DEFAULT_SCHEDULE } from "@backups/shared/api/schedule";
-import type { AgentInfo, Source } from "@backups/shared/api/sources";
+import type { AgentInfo, Skip, Source } from "@backups/shared/api/sources";
 import type { Target } from "@backups/shared/api/target";
 
 /** Answers of the API for tests, with overrides. */
@@ -12,8 +12,15 @@ export const IDS = {
   drive: "0b5a3e5e-3c1f-4d8e-9f3a-000000000002",
   personio: "0b5a3e5e-3c1f-4d8e-9f3a-000000000003",
   s3: "0b5a3e5e-3c1f-4d8e-9f3a-000000000004",
+  github: "0b5a3e5e-3c1f-4d8e-9f3a-000000000005",
+  hubspot: "0b5a3e5e-3c1f-4d8e-9f3a-000000000006",
+  gmail: "0b5a3e5e-3c1f-4d8e-9f3a-000000000007",
+  notion: "0b5a3e5e-3c1f-4d8e-9f3a-000000000008",
   run: "0b5a3e5e-3c1f-4d8e-9f3a-0000000000a1",
 };
+
+/** A source that skips no files. */
+const NO_SKIP: Skip = { videos: false, fileTypes: [], folders: [], largerThan: null };
 
 const base = {
   enabled: true,
@@ -62,6 +69,7 @@ export function driveSource(overrides: Partial<Extract<Source, { kind: "google_d
     config: {
       subject: "backup@example.org",
       scope: { type: "shared_drive", driveId: "0AbCdEfGhIjKlMnOp" },
+      skip: NO_SKIP,
       serviceAccountEmail: "backups@project.iam.gserviceaccount.com",
       serviceAccountClientId: "112233445566778899",
     },
@@ -99,8 +107,61 @@ export function s3Source(overrides: Partial<Extract<Source, { kind: "s3_bucket" 
       bucket: "acme-library",
       prefix: "originals",
       accessKeyId: "LIBRARYREAD",
+      skip: NO_SKIP,
       secretAccessKeyHint: "…b33f",
     },
+    agent: null,
+    ...overrides,
+  };
+}
+
+export function githubSource(overrides: Partial<Extract<Source, { kind: "github" }>> = {}): Source {
+  return {
+    ...base,
+    id: IDS.github,
+    name: "Code",
+    kind: "github",
+    config: { organization: null, repositories: ["acme/website", "acme/handbook"], tokenHint: "…c0de" },
+    agent: null,
+    ...overrides,
+  };
+}
+
+export function hubspotSource(overrides: Partial<Extract<Source, { kind: "hubspot" }>> = {}): Source {
+  return {
+    ...base,
+    id: IDS.hubspot,
+    name: "CRM",
+    kind: "hubspot",
+    config: { accessTokenHint: "…c0de" },
+    agent: null,
+    ...overrides,
+  };
+}
+
+export function gmailSource(overrides: Partial<Extract<Source, { kind: "gmail" }>> = {}): Source {
+  return {
+    ...base,
+    id: IDS.gmail,
+    name: "Mail",
+    kind: "gmail",
+    config: {
+      users: ["ada@example.org", "grace@example.org"],
+      serviceAccountEmail: "backups@project.iam.gserviceaccount.com",
+      serviceAccountClientId: "112233445566778899",
+    },
+    agent: null,
+    ...overrides,
+  };
+}
+
+export function notionSource(overrides: Partial<Extract<Source, { kind: "notion" }>> = {}): Source {
+  return {
+    ...base,
+    id: IDS.notion,
+    name: "Wiki pages",
+    kind: "notion",
+    config: { skip: { videos: false, fileTypes: [] }, tokenHint: "…c0de" },
     agent: null,
     ...overrides,
   };

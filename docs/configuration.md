@@ -19,33 +19,117 @@ alerts) is set up in the app: on its pages, or on the server with
 
 ## Sign-in and admins
 
-Only admins sign in. A person is an admin when their address is in
-`ADMIN_EMAILS` or they are in a group of `ADMIN_GROUPS`; everyone else is
-refused. This is checked at every sign-in.
+Backups has one staff role, administrator. Sign-in stays locked until a server
+operator assigns at least one administrator. This applies to upgrades too.
+An address in `ADMIN_EMAILS` no longer grants access. Remove that variable
+and the obsolete `OIDC_PKCE` and `OIDC_REQUIRE_EMAIL_VERIFIED` switches.
+Use HTTPS in production and a provider with discovery, PKCE and signed ID
+tokens. Register the callback above.
 
-| Variable                      | Default                | Meaning                                                                                                                                     |
-| ----------------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ADMIN_EMAILS`                |                        | Comma-separated addresses. People removed from it lose access when the app restarts.                                                        |
-| `ADMIN_GROUPS`                |                        | Comma-separated groups from `OIDC_GROUPS_CLAIM`, e.g. `/backup-admins`. Keycloak group paths include subgroups.                             |
-| `OIDC_GROUPS_CLAIM`           | `groups`               | The claim with a person's groups (ID token or userinfo). A dotted name reads a nested claim.                                                |
-| `OIDC_PROVIDER_NAME`          | `single sign-on`       | Shown on the sign-in button.                                                                                                                |
-| `OIDC_SCOPES`                 | `openid email profile` | Add the scope that brings the groups, if your provider needs one.                                                                           |
-| `OIDC_PKCE`                   | `true`                 | Turn off only for providers that reject PKCE.                                                                                               |
-| `OIDC_REQUIRE_EMAIL_VERIFIED` | `true`                 | Sign in only with addresses the provider verified (`email_verified`). Turn off only for providers that do not send it (Microsoft Entra ID). |
-| `SESSION_HOURS`               | `12`                   | Sessions end this many hours after sign-in.                                                                                                 |
-| `APP_NAME`                    | `Backups`              | The name in the browser and on the sign-in page.                                                                                            |
+| Variable             | Default                | Meaning                                                                        |
+| -------------------- | ---------------------- | ------------------------------------------------------------------------------ |
+| `ADMIN_GROUPS`       |                        | Comma-separated exact names, e.g. `/backup-admins`. Required in group mode.    |
+| `OIDC_GROUPS_CLAIM`  | `groups`               | Array of group names. A dotted name reads a nested claim.                      |
+| `OIDC_PROVIDER_NAME` | `single sign-on`       | Shown on the sign-in button.                                                   |
+| `OIDC_SCOPES`        | `openid email profile` | Keep `openid`. Include the provider's group scope if necessary.                |
+| `SESSION_HOURS`      | `12`                   | Upper limit on browser sessions. The shorter identity limits below also apply. |
+| `APP_NAME`           | `Backups`              | Name in the browser and on the sign-in page.                                   |
+
+### Review and assign administrators
+
+1. Run `docker compose exec -T web cli staff status` in a private terminal.
+   It shows app user IDs and contact addresses. Verify each person's
+   issuer and subject (`sub`) for this client with the provider administrator.
+   Addresses are review hints only. Save a private copy of the mapping.
+2. Write `staff.json` with the exact configured issuer and client ID. For a
+   **new** administrator supply a contact email as in the example. For an
+   **existing** account replace that entry with
+   `{"userId":"APP-USER-UUID","subject":"PROVIDER-SUBJECT"}`. Keep the app
+   ID to preserve ownership and audit history.
+
+   ```json
+   {
+     "policy": {
+       "issuer": "https://sso.example.org/realms/staff",
+       "clientId": "backups",
+       "mode": "groups",
+       "source": "id_token",
+       "maxAgeSeconds": 600
+     },
+     "admins": [{ "email": "admin@example.org", "subject": "verified-provider-subject" }],
+     "unassigned": []
+   }
+   ```
+
+   Group mode requires **both** assignment and membership in an allowed
+   group. Choose exactly one source, `id_token` or `userinfo`. A missing
+   claim, mismatched subject or unavailable group service denies sign-in.
+   For a provider without usable groups choose `"mode":"local"` and omit
+   `source`. Only the operator's assigned administrators can sign in.
+   Both modes always require OIDC.
+
+3. Include every assigned or active administrator in `admins` or put their
+   app user ID in `unassigned` to revoke access. Once set up, an empty
+   `admins` list can revoke the final administrator. A previously unassigned
+   account requires a separate review with `"enable":true` on its entry
+   under the same issuer. Never reassign an old subject to another user.
+4. Dry-run the mapping, compare the proposed IDs and removals against the
+   file, then substitute the returned `review` hash for `HASH`. A stale
+   review fails. Apply ends all browser sessions and pending sign-ins.
+   Agent credentials and scheduled backups stay in place.
+
+   ```sh
+   docker compose exec -T web cli staff plan < staff.json
+   docker compose exec -T web cli staff apply --review HASH < staff.json
+   docker compose exec -T web cli staff status
+   ```
+
+5. Check an assigned account and an unassigned account. In group mode an
+   assigned account becomes active when membership is verified. A failed
+   group check ends that user's sessions. Set `maxAgeSeconds` from 60 to 3600. Sessions expire no later than that many seconds after the ID token
+   was issued, or at token expiry if earlier. Sessions cannot refresh in
+   place. During an outage existing sessions last at most this long.
+   For immediate removal apply an updated mapping.
+
+### Change providers or group rules
+
+Keep the previous configuration and mapping. For an initial upgrade take
+a database backup first. Prefer migrating existing users on the original
+provider before changing provider. For a simultaneous upgrade and provider
+change, verify and supply the old issuer in the top-level `legacyIssuer`
+field. Without it, earlier subjects are reserved on the configured issuer.
+
+Configure the new provider or group rules and restart the web service.
+Changed settings lock sign-in until the matching mapping is reviewed and
+applied. Use existing app IDs and verified new subjects. Test sign-in,
+verify the same user IDs and confirm removed accounts stay out.
+To roll back, restore the former settings, restart the service and run
+`docker compose exec -T web cli staff rollback --revision UUID` with the
+**current** revision from `staff status`. Only accounts assigned in both
+revisions return. If none remain or there is no previous reviewed revision,
+review and apply a corrected mapping instead.
 
 ## Backups
 
-| Variable                                           | Default         | Meaning                                                                                                          |
-| -------------------------------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `TZ`                                               | `UTC`           | The time zone of schedules and the daily upkeep, e.g. `Europe/Berlin`.                                           |
-| `DATA_DIR`                                         | `/data` (image) | Local copies of Google Drive, S3 buckets and Personio (`staging/`) and restic's cache (`cache/`). A volume.      |
-| `AGENT_PART_MB`                                    | `16`            | Size of the parts in which agents send their streams. The reverse proxy must accept request bodies of this size. |
-| `AGENT_POLL_SECONDS`                               | `30`            | How often agents ask for work.                                                                                   |
-| `RUN_HISTORY_DAYS`                                 | `180`           | Finished runs older than this are deleted (the newest of each source stays). `0` keeps them all.                 |
-| `AUDIT_LOG_DAYS`                                   | `730`           | Audit log entries older than this are deleted. `0` keeps them all.                                               |
-| `RESTIC_BINARY`, `RCLONE_BINARY`, `PG_DUMP_BINARY` | the image's     | The programs, for development outside the image.                                                                 |
+| Variable                                                         | Default         | Meaning                                                                                                                                                                                                                       |
+| ---------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TZ`                                                             | `UTC`           | The time zone of schedules and the daily upkeep, e.g. `Europe/Berlin`.                                                                                                                                                        |
+| `DATA_DIR`                                                       | `/data` (image) | Outlines of Google Drive, S3 buckets, Personio, GitHub, HubSpot, Gmail and Notion (`staging/`, `outline/`), a run's downloads and clones (HubSpot's export in `outline/<id>/spool`), and restic's cache (`cache/`). A volume. |
+| `AGENT_PART_MB`                                                  | `16`            | Size of the parts in which agents send their streams. The reverse proxy must accept request bodies of this size.                                                                                                              |
+| `AGENT_POLL_SECONDS`                                             | `30`            | How often agents ask for work.                                                                                                                                                                                                |
+| `RUN_HISTORY_DAYS`                                               | `180`           | Finished runs older than this are deleted (the newest of each source stays). `0` keeps them all.                                                                                                                              |
+| `AUDIT_LOG_DAYS`                                                 | `730`           | Audit log entries older than this are deleted. `0` keeps them all.                                                                                                                                                            |
+| `RESTIC_BINARY`, `RCLONE_BINARY`, `GIT_BINARY`, `PG_DUMP_BINARY` | the image's     | The programs, for development outside the image.                                                                                                                                                                              |
+
+## Alerts
+
+The email settings and the heartbeat URL are set in the app (**Settings →
+Notifications**). Slack needs one value here, so that admins only enter a
+Slack ID.
+
+| Variable          | Default | Meaning                                                                                                                                                                                                         |
+| ----------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SLACK_BOT_TOKEN` |         | The bot token (`xoxb-…`) of a Slack app with the scope `chat:write`: alerts go to the channel or member ID saved under **Settings → Notifications** ([Slack](deployment.md#slack)). No Slack alerts when unset. |
 
 ## Processes and server
 

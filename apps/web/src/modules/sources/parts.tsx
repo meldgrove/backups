@@ -3,7 +3,11 @@ import { toast } from "sonner";
 import {
   Building2,
   CloudUpload,
+  FolderGit2,
+  Handshake,
   HardDrive,
+  Mail,
+  NotebookText,
   Package,
   Play,
   TriangleAlert,
@@ -36,6 +40,10 @@ export const KIND_ICONS: Record<SourceKind, LucideIcon> = {
   google_drive: CloudUpload,
   personio: Building2,
   s3_bucket: HardDrive,
+  github: FolderGit2,
+  hubspot: Handshake,
+  gmail: Mail,
+  notion: NotebookText,
 };
 
 /** What each kind backs up, for the kind chooser and the empty dashboard. */
@@ -44,6 +52,10 @@ export const KIND_TEXTS = {
   google_drive: "kindGoogleDrive",
   personio: "kindPersonio",
   s3_bucket: "kindS3Bucket",
+  github: "kindGithub",
+  hubspot: "kindHubSpot",
+  gmail: "kindGmail",
+  notion: "kindNotion",
 } as const satisfies Record<SourceKind, keyof typeof messages.en>;
 
 const DAY_KEYS = ["day0", "day1", "day2", "day3", "day4", "day5", "day6"] as const;
@@ -67,17 +79,28 @@ export function useScheduleText() {
 
 const list = new Intl.ListFormat("en-US", { type: "conjunction" });
 
-/** "14 days, 8 weeks, and 12 months", or null when nothing is kept. */
-export function useRetentionList() {
+/**
+ * What a retention keeps, as a sentence: "With these numbers: the last 5
+ * snapshots and the newest snapshot of each of the last 24 hours, 14 days,
+ * and 8 weeks."
+ */
+export function useRetentionText() {
   const t = useT(messages);
   return (retention: Retention) => {
     const parts = [
+      retention.hourly > 0 ? t("hours", { count: retention.hourly }) : null,
       retention.daily > 0 ? t("days", { count: retention.daily }) : null,
       retention.weekly > 0 ? t("weeks", { count: retention.weekly }) : null,
       retention.monthly > 0 ? t("months", { count: retention.monthly }) : null,
       retention.yearly > 0 ? t("years", { count: retention.yearly }) : null,
     ].filter((part): part is string => part !== null);
-    return parts.length ? list.format(parts) : null;
+    const periods = parts.length ? list.format(parts) : null;
+    if (retention.last > 0) {
+      return periods
+        ? t("retentionSummaryLastAnd", { count: retention.last, list: periods })
+        : t("retentionSummaryLast", { count: retention.last });
+    }
+    return periods ? t("retentionSummary", { list: periods }) : t("retentionNone");
   };
 }
 

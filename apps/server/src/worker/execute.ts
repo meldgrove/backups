@@ -6,27 +6,33 @@ import { logger } from "../logger";
 import {
   appendLog,
   anyRunning,
+  endInterruptedRuns,
   finishRun,
   isCancelRequested,
   lockClaims,
   type RunOutcome,
 } from "../runs/service";
-import { backupCommandOutput, backupDirectory, SELF_TAG, sourceTag, type Repository } from "../restic/restic";
+import { backupCommandOutput, removeStaleLocks, SELF_TAG, type Repository } from "../restic/restic";
 import { openRepository } from "../target/target";
-import { copyDrive, stagingDir } from "../sources/google-drive";
-import { exportPersonio } from "../sources/personio";
-import { copyS3Bucket } from "../sources/s3-bucket";
+import { githubOutline } from "../sources/github";
+import { gmailOutline } from "../sources/gmail";
+import { driveOutline } from "../sources/google-drive";
+import { hubspotOutline } from "../sources/hubspot";
+import { notionOutline } from "../sources/notion";
+import { backupOutline } from "../sources/outline";
+import { personioOutline } from "../sources/personio";
+import { s3BucketOutline } from "../sources/s3-bucket";
 import { getSourceRow } from "../sources/service";
 import { runMaintenance } from "./maintenance";
 
 type RunRow = typeof runs.$inferSelect;
 
 /** Kinds of source the worker backs up itself (app sources are backed up by their agent). */
-const LOCAL_KINDS = ["google_drive", "personio", "s3_bucket"];
+const LOCAL_KINDS = ["google_drive", "personio", "s3_bucket", "github", "hubspot", "gmail", "notion"];
 
 /**
  * Claims the next run the worker executes: the oldest queued Google Drive,
- * S3 bucket or Personio backup, this app's own backup, or the upkeep. The upkeep
+ * S3 bucket, Personio, GitHub, HubSpot, Gmail or Notion backup, this app's own backup, or the upkeep. The upkeep
  * waits while any backup runs (it needs the repository to itself).
  */
 export async function claimNextRun(db: Db): Promise<RunRow | null> {
@@ -65,21 +71,32 @@ export async function claimNextRun(db: Db): Promise<RunRow | null> {
 
 /**
  * Runs that count as running although the worker executes none have lost
- * their process: when the worker starts, and before each claim (a run whose
- * end the database did not take would otherwise run forever and hold back
- * the upkeep and its source's next backups). Run a single worker.
+ * their process. Run a single worker.
+ *
+ * - `restart`: when the worker starts, the process before it ended during
+ *   them without stopping them (a crash, a kill): a scheduled run is queued
+ *   again, once; others fail (endInterruptedRuns, `lost`). A worker that
+ *   stops (a deploy) queues its run again itself (executeRun).
+ * - `lost_end`: before each claim, a run whose end the database did not
+ *   take fails; it would otherwise run forever and hold back the upkeep and
+ *   its source's next backups.
  */
-export async function failInterruptedRuns(db: Db, error = "The worker restarted during the run") {
+export async function failInterruptedRuns(db: Db, cause: "restart" | "lost_end") {
   const localSources = db.select({ id: sources.id }).from(sources).where(inArray(sources.kind, LOCAL_KINDS));
+  const workerRuns = sql`(${runs.kind} in ('self', 'maintenance') or (${runs.kind} = 'backup' and ${runs.sourceId} in ${localSources}))`;
+  if (cause === "restart") {
+    const requeued = await endInterruptedRuns(db, workerRuns, "The worker restarted during the run", "lost");
+    if (requeued.length > 0) logger.warn({ count: requeued.length }, "runs queued again after a restart");
+    return;
+  }
   const interrupted = await db
     .update(runs)
-    .set({ status: "failed", finishedAt: sql`now()`, error })
-    .where(
-      and(
-        eq(runs.status, "running"),
-        sql`(${runs.kind} in ('self', 'maintenance') or (${runs.kind} = 'backup' and ${runs.sourceId} in ${localSources}))`,
-      ),
-    )
+    .set({
+      status: "failed",
+      finishedAt: sql`now()`,
+      error: "The run ended, but its result could not be saved",
+    })
+    .where(and(eq(runs.status, "running"), workerRuns))
     .returning({ id: runs.id });
   if (interrupted.length > 0) logger.warn({ count: interrupted.length }, "runs without a process ended");
 }
@@ -107,30 +124,28 @@ async function backupSource(
 ): Promise<RunOutcome> {
   const source = await getSourceRow(db, run.sourceId!);
   const log = (line: string) => appendLog(db, run.id, line);
-  const copied =
+  const outline =
     source.kind === "google_drive"
-      ? await copyDrive(source, { signal, log })
+      ? driveOutline(source, { signal, log })
       : source.kind === "s3_bucket"
-        ? await copyS3Bucket(source, { signal, log })
-        : await exportPersonio(source, { signal, log });
-  if (copied.errors.length > 0) await appendLog(db, run.id, ...copied.errors.slice(0, 100));
-  await log("Saving the snapshot");
-  const result = await backupDirectory(repository, {
-    tag: sourceTag(source.id),
-    directory: stagingDir(source.id),
-    signal,
-  });
-  if (result.errors.length > 0) await appendLog(db, run.id, ...result.errors.slice(0, 50));
-  const warnings = [
-    ...copied.warnings,
-    ...(result.incomplete ? ["Some files of the local copy could not be read"] : []),
-  ];
+        ? s3BucketOutline(source, { signal, log })
+        : source.kind === "github"
+          ? githubOutline(source, { signal, log })
+          : source.kind === "hubspot"
+            ? hubspotOutline(source, { signal, log })
+            : source.kind === "gmail"
+              ? gmailOutline(source, { signal, log })
+              : source.kind === "notion"
+                ? notionOutline(source, { signal, log })
+                : personioOutline(source, { signal, log });
+  const result = await backupOutline({ sourceId: source.id, repository, source: outline, signal, log });
+  if (result.errors.length > 0) await appendLog(db, run.id, ...result.errors.slice(0, 150));
   await log(`Snapshot ${result.snapshotId.slice(0, 8)} saved`);
   return {
-    status: warnings.length > 0 ? "warning" : "succeeded",
+    status: result.warnings.length > 0 ? "warning" : "succeeded",
     snapshotId: result.snapshotId,
     stats: result.stats,
-    warnings,
+    warnings: result.warnings,
   };
 }
 
@@ -152,9 +167,31 @@ async function backupSelf(
   return { status: "succeeded", snapshotId: result.snapshotId, stats: result.stats, warnings: [] };
 }
 
-/** Executes a claimed run to its end; an admin's cancellation stops it within seconds. */
-export async function executeRun(db: Db, run: RunRow) {
+/**
+ * Removes the repository's stale locks before a run, so that a lock no
+ * restic holds any more never holds back backups and the upkeep. The run
+ * goes on when that fails: its own restic commands then report the problem.
+ */
+async function clearStaleLocks(db: Db, run: RunRow, repository: Repository, signal: AbortSignal) {
+  try {
+    const removed = await removeStaleLocks(repository, signal);
+    if (removed === 0) return;
+    await appendLog(db, run.id, `Removed ${removed} stale lock(s) from the repository`);
+    logger.warn({ runId: run.id, count: removed }, "stale restic locks removed");
+  } catch (error) {
+    if (signal.aborted) throw error;
+    logger.warn({ err: error, runId: run.id }, "stale restic locks could not be removed");
+  }
+}
+
+/**
+ * Executes a claimed run to its end; an admin's cancellation stops it within
+ * seconds. `stop` (the worker stops, as for a deploy) stops it too: restic
+ * removes its locks, and the run is queued again, whatever its trigger.
+ */
+export async function executeRun(db: Db, run: RunRow, stop?: AbortSignal) {
   const controller = new AbortController();
+  const signal = stop ? AbortSignal.any([controller.signal, stop]) : controller.signal;
   const watcher = setInterval(() => {
     void isCancelRequested(db, run.id).then(
       (cancel) => cancel && controller.abort(),
@@ -165,10 +202,21 @@ export async function executeRun(db: Db, run: RunRow) {
   let outcome: RunOutcome;
   try {
     const repository = await openRepository(db);
-    if (run.kind === "maintenance") outcome = await runMaintenance(db, run, repository, controller.signal);
-    else if (run.kind === "self") outcome = await backupSelf(db, run, repository, controller.signal);
-    else outcome = await backupSource(db, run, repository, controller.signal);
+    await clearStaleLocks(db, run, repository, signal);
+    if (run.kind === "maintenance") outcome = await runMaintenance(db, run, repository, signal);
+    else if (run.kind === "self") outcome = await backupSelf(db, run, repository, signal);
+    else outcome = await backupSource(db, run, repository, signal);
   } catch (error) {
+    if (stop?.aborted && !controller.signal.aborted) {
+      const requeued = await endInterruptedRuns(
+        db,
+        eq(runs.id, run.id),
+        "The worker stopped during the run",
+        "stopped",
+      );
+      logger.info({ runId: run.id, code: requeued.length > 0 ? "requeued" : "ended" }, "run interrupted");
+      return;
+    }
     const message = error instanceof Error ? error.message : "The run failed";
     outcome = controller.signal.aborted
       ? { status: "cancelled", error: "Cancelled by an admin" }
@@ -181,11 +229,12 @@ export async function executeRun(db: Db, run: RunRow) {
   logger.info({ runId: run.id, status: outcome.status, code: run.kind }, "run finished");
 }
 
-/** One step of the worker: claim and execute the next run, if any. */
-export async function executeNext(db: Db): Promise<boolean> {
-  await failInterruptedRuns(db, "The run ended, but its result could not be saved");
+/** One step of the worker: claim and execute the next run, if any; none once `stop` is aborted. */
+export async function executeNext(db: Db, stop?: AbortSignal): Promise<boolean> {
+  if (stop?.aborted) return false;
+  await failInterruptedRuns(db, "lost_end");
   const run = await claimNextRun(db);
   if (!run) return false;
-  await executeRun(db, run);
-  return true;
+  await executeRun(db, run, stop);
+  return !stop?.aborted;
 }

@@ -7,8 +7,8 @@ import { z } from "zod";
  */
 
 export const AGENT_TOKEN_PREFIX = "mgb_";
-/** `mgb_` and 32 random bytes in base64url. */
-export const AGENT_TOKEN = /^mgb_[A-Za-z0-9_-]{43}$/;
+/** Existing sources may have a legacy prefix. Authenticate the full token, including its prefix. */
+export const AGENT_TOKEN = /^(?:mgb|bkp)_[A-Za-z0-9_-]{43}$/;
 
 export const agentPollSchema = z.object({
   agent: z.object({ version: z.string().max(100) }),
@@ -41,6 +41,9 @@ export const agentCompleteSchema = z.object({
   warnings: z.array(z.string().max(500)).max(100).default([]),
 });
 export type AgentComplete = z.infer<typeof agentCompleteSchema>;
+
+/** An orderly agent shutdown during a job, e.g. for an upgrade. */
+export const AGENT_STOPPED_MESSAGE = "The agent was stopped";
 
 export const agentFailSchema = z.object({ message: z.string().max(500) });
 

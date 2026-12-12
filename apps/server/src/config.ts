@@ -62,13 +62,15 @@ const schema = z
     WEB_DIST_DIR: optional(z.string()),
     MIGRATIONS_DIR: optional(z.string()),
     /**
-     * Local data: the copies of Google Drive and Personio between runs
-     * (`staging/`) and restic's cache (`cache/`). Keep it on a volume.
+     * Local data: the outlines of Google Drive, S3 buckets, Personio, GitHub, Gmail, Notion and HubSpot
+     * (`staging/`, with their manifests in `outline/`), the downloads of a run,
+     * and restic's cache (`cache/`). Keep it on a volume.
      */
     DATA_DIR: withDefault(z.string(), ".data"),
-    /** The restic and rclone programs (the image has both on the PATH). */
+    /** The restic, rclone and git programs (the image has them on the PATH). */
     RESTIC_BINARY: withDefault(z.string(), "restic"),
     RCLONE_BINARY: withDefault(z.string(), "rclone"),
+    GIT_BINARY: withDefault(z.string(), "git"),
     /** pg_dump for this app's own database (the image has version 18). */
     PG_DUMP_BINARY: withDefault(z.string(), "pg_dump"),
     /** Size of the parts in which agents send their stream, in MiB. Proxies must accept bodies this large. */
@@ -83,22 +85,17 @@ const schema = z
     OIDC_CLIENT_SECRET: z.string().min(1),
     OIDC_PROVIDER_NAME: withDefault(z.string().max(40), "single sign-on"),
     OIDC_SCOPES: withDefault(z.string(), "openid email profile"),
-    /** Proof Key for Code Exchange; turn off only for providers that reject it. */
-    OIDC_PKCE: flag(true),
     /** The claim with a person's groups, for ADMIN_GROUPS. A dotted name reads a nested claim. */
     OIDC_GROUPS_CLAIM: withDefault(z.string().min(1).max(100), "groups"),
-    /** Comma-separated email addresses that are admins (the only people who may sign in). */
-    ADMIN_EMAILS: withDefault(z.string(), ""),
     /** Comma-separated groups (from OIDC_GROUPS_CLAIM) whose members are admins. */
     ADMIN_GROUPS: withDefault(z.string(), ""),
-    /**
-     * Sign in only when the provider says the email address is verified
-     * (claim `email_verified`). Turn off only for providers that do not send
-     * the claim (Microsoft Entra ID) and where people cannot choose their address.
-     */
-    OIDC_REQUIRE_EMAIL_VERIFIED: flag(true),
     /** Sessions end this many hours after sign-in; using the app does not extend them. */
     SESSION_HOURS: withDefault(z.coerce.number().int().min(1).max(720), 12),
+    /**
+     * The bot token of a Slack app with the scope chat:write: alerts go to
+     * the Slack ID that admins save on the Notifications page. Off when unset.
+     */
+    SLACK_BOT_TOKEN: optional(z.string()),
     /** Days the audit log keeps entries; the worker deletes older ones. 0 keeps them all. */
     AUDIT_LOG_DAYS: withDefault(z.coerce.number().int().min(0).max(36_500), 730),
     /** Days the run history keeps finished runs; 0 keeps them all. */
@@ -148,11 +145,6 @@ const schema = z
     if (Buffer.from(value.ENCRYPTION_KEY, "base64").length !== 32) {
       ctx.addIssue({ code: "custom", path: ["ENCRYPTION_KEY"], message: "Must be 32 bytes, base64-encoded" });
     }
-    for (const email of splitList(value.ADMIN_EMAILS)) {
-      if (!z.email().safeParse(email).success) {
-        ctx.addIssue({ code: "custom", path: ["ADMIN_EMAILS"], message: `Not an email address: ${email}` });
-      }
-    }
     try {
       new Intl.DateTimeFormat("en-US", { timeZone: value.TZ });
     } catch {
@@ -160,15 +152,7 @@ const schema = z
     }
   });
 
-function splitList(value: string): string[] {
-  return value
-    .split(",")
-    .map((item) => item.trim().toLowerCase())
-    .filter(Boolean);
-}
-
 export type Config = z.infer<typeof schema> & {
-  adminEmails: string[];
   adminGroups: string[];
 };
 
@@ -187,7 +171,6 @@ export function config(): Config {
   cached = {
     ...value,
     APP_URL: value.APP_URL.replace(/\/+$/, ""),
-    adminEmails: splitList(value.ADMIN_EMAILS),
     adminGroups: value.ADMIN_GROUPS.split(",")
       .map((group) => group.trim())
       .filter(Boolean),

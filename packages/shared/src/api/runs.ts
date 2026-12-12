@@ -2,7 +2,16 @@ import { z } from "zod";
 import { idSchema, pageQuerySchema } from "./common";
 
 /** The kinds of source (sources.ts has the same list; repeated here to keep the files independent). */
-const runSourceKindSchema = z.enum(["app", "google_drive", "personio"]);
+const runSourceKindSchema = z.enum([
+  "app",
+  "google_drive",
+  "personio",
+  "s3_bucket",
+  "github",
+  "hubspot",
+  "gmail",
+  "notion",
+]);
 
 /**
  * A run: one backup of a source, the app's own database (`self`), or the
@@ -22,7 +31,12 @@ export type RunStatus = z.infer<typeof runStatusSchema>;
 
 export const FINISHED_RUN_STATUSES: RunStatus[] = ["succeeded", "warning", "failed", "cancelled"];
 
-export const runTriggerSchema = z.enum(["schedule", "manual"]);
+/**
+ * schedule; manual (an admin, "Back up now"); retry: a scheduled run that a
+ * crash interrupted, queued again once. A run that a deploy stopped is
+ * queued again with its trigger as it was.
+ */
+export const runTriggerSchema = z.enum(["schedule", "manual", "retry"]);
 
 export const runStatsSchema = z.object({
   /** Bytes read from the source. */
