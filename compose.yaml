@@ -106,7 +106,7 @@ services:
 
   # Automatic updates and the update button of admins (docs/deployment.md).
   # It installs nothing until the server runs `updater host-setup`: then
-  # admins choose Stable or Preview in the app, and for each installation the
+  # for each Stable installation the
   # server writes the version into BACKUPS_VERSION, pulls it, runs
   # `docker compose up --wait`, and goes back to the version before when it
   # does not become healthy. Only the app reaches its API: never publish a

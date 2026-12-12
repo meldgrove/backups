@@ -61,10 +61,9 @@ open the Terminal of the resource, choose the `web` container and run
 
 ## Automatic updates
 
-On Coolify, the image tag in `BACKUPS_VERSION` decides what installs: a
-series such as `0.1` gets its releases, `latest` every release (also those
-with upgrade steps), `preview` every preview. Admins see the update button
-as on a server, but cannot switch the channel in the app.
+Set `BACKUPS_VERSION` to a release series such as `0.1` for automatic
+updates within that series. The old `preview` tag stays frozen. Check
+upgrade steps and database compatibility before changing the tag.
 
 1. Under Settings > Advanced, turn on API Access if it is off.
 2. Under Keys & Tokens > API Tokens, create a token with only the `deploy`
