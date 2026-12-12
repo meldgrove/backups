@@ -7,10 +7,18 @@ import { DEFAULT_RETENTION } from "@backups/shared/api/schedule";
 import { getDb } from "../db/client";
 import { runs, sources } from "../db/schema";
 import { resetConfigForTests } from "../config";
-import { listSnapshots, SELF_TAG } from "../restic/restic";
+import { listSnapshots, runRestic, SELF_TAG } from "../restic/restic";
 import { openRepository } from "../target/target";
-import { createUser, request, resetDatabase, setUpTarget } from "../test/helpers";
-import { claimNextRun, executeNext, pgEnv } from "./execute";
+import {
+  createUser,
+  eventually,
+  leaveStaleLock,
+  locksOf,
+  request,
+  resetDatabase,
+  setUpTarget,
+} from "../test/helpers";
+import { claimNextRun, executeNext, failInterruptedRuns, pgEnv } from "./execute";
 import { AGENT_PICKUP_MS, expireAgentRuns, planRuns } from "./scheduler";
 
 vi.mock("../auth/resolve", () => import("../test/resolve-mock"));
@@ -98,6 +106,26 @@ describe("the worker", () => {
     );
   });
 
+  it("removes a stale lock before a run, so the upkeep does not wait for it", async () => {
+    const admin = await createUser();
+    await setUpTarget(admin);
+    const repository = await openRepository(getDb());
+    // A backup's lock that no restic holds any more; prune needs the repository to
+    // itself and would wait for the lock for up to 2 hours, holding back the backups.
+    await leaveStaleLock(repository);
+    const [queued] = await getDb()
+      .insert(runs)
+      .values({ kind: "maintenance", sourceId: null, trigger: "manual" })
+      .returning();
+
+    // Still waiting after 20 seconds, the upkeep would stop and go back into the queue.
+    await executeNext(getDb(), AbortSignal.timeout(20_000));
+    const [upkeep] = await getDb().select().from(runs).where(eq(runs.id, queued!.id));
+    expect(upkeep).toMatchObject({ status: "succeeded", error: null });
+    expect(upkeep!.log.join("\n")).toMatch(/Removed 1 stale lock\(s\) from the repository/);
+    expect(await locksOf(repository)).toEqual([]);
+  }, 60_000);
+
   it("ends a run that was left running, so the next ones start", async () => {
     // As after a database outage at the end of a run: its end was never saved.
     const [stuck] = await getDb()
@@ -113,6 +141,105 @@ describe("the worker", () => {
     const [upkeep] = await getDb().select().from(runs).where(eq(runs.kind, "maintenance"));
     expect(upkeep!.status).toBe("failed");
     expect(upkeep!.error).toMatch(/Set up the target/);
+  });
+
+  it("queues a scheduled run again once that a crashed worker left running", async () => {
+    const [scheduled] = await getDb()
+      .insert(runs)
+      .values({ kind: "self", sourceId: null, trigger: "schedule", status: "running", startedAt: new Date() })
+      .returning();
+    const [manual] = await getDb()
+      .insert(runs)
+      .values({
+        kind: "maintenance",
+        sourceId: null,
+        trigger: "manual",
+        status: "running",
+        startedAt: new Date(),
+      })
+      .returning();
+    const [cancelling] = await getDb()
+      .insert(runs)
+      .values({
+        kind: "maintenance",
+        sourceId: null,
+        trigger: "schedule",
+        status: "running",
+        startedAt: new Date(),
+        cancelRequested: true,
+      })
+      .returning();
+
+    await failInterruptedRuns(getDb(), "restart");
+    const row = async (id: string) => (await getDb().select().from(runs).where(eq(runs.id, id)))[0]!;
+    const requeued = await row(scheduled!.id);
+    expect(requeued).toMatchObject({ status: "queued", trigger: "retry", startedAt: null, error: null });
+    expect(requeued.queuedAt.getTime()).toBeGreaterThan(scheduled!.queuedAt.getTime() - 1);
+    expect(requeued.log.join("\n")).toMatch(/The worker restarted during the run; queued again/);
+    expect(await row(manual!.id)).toMatchObject({
+      status: "failed",
+      error: "The worker restarted during the run",
+    });
+    expect(await row(cancelling!.id)).toMatchObject({ status: "cancelled", error: "Cancelled by an admin" });
+
+    // The retry runs; a second restart during it ends it.
+    expect((await claimNextRun(getDb()))!.id).toBe(scheduled!.id);
+    await failInterruptedRuns(getDb(), "restart");
+    expect(await row(scheduled!.id)).toMatchObject({
+      status: "failed",
+      trigger: "retry",
+      error: "The worker restarted during the run",
+    });
+  });
+
+  it("stops the run when the worker stops, and queues it again each time, whatever its trigger", async () => {
+    const admin = await createUser();
+    await setUpTarget(admin);
+    // A pg_dump that takes long: the worker stops while restic reads it. Like a real
+    // pg_dump, it writes all the time, so it ends once restic stopped reading.
+    const directory = await mkdtemp(path.join(os.tmpdir(), "backup-pgdump-"));
+    const slow = path.join(directory, "pg_dump");
+    await writeFile(slow, "#!/bin/sh\nwhile :; do echo row; sleep 0.1; done\n");
+    await chmod(slow, 0o755);
+    const fast = process.env.PG_DUMP_BINARY;
+    process.env.PG_DUMP_BINARY = slow;
+    resetConfigForTests();
+    try {
+      // An admin's "Back up now": a deploy is no reason for it to fail.
+      const [queued] = await getDb()
+        .insert(runs)
+        .values({ kind: "self", sourceId: null, trigger: "manual" })
+        .returning();
+      const runOf = async () => (await getDb().select().from(runs).where(eq(runs.id, queued!.id)))[0]!;
+      // Two deploys, one after the other, while the run executes.
+      for (const deploy of [1, 2]) {
+        const stop = new AbortController();
+        const executing = executeNext(getDb(), stop.signal);
+        await eventually(async () => {
+          const run = await runOf();
+          const dumping = run.log.filter((line) => line.endsWith("Dumping this app's database"));
+          return run.status === "running" && dumping.length === deploy ? true : undefined;
+        });
+        // Give restic a moment to start pg_dump and take its lock.
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        stop.abort();
+        expect(await executing).toBe(false);
+        const run = await runOf();
+        expect(run).toMatchObject({ status: "queued", trigger: "manual", startedAt: null, error: null });
+        const requeued = run.log.filter((line) =>
+          line.endsWith("The worker stopped during the run; queued again"),
+        );
+        expect(requeued).toHaveLength(deploy);
+        // restic stopped cleanly: it left no lock that would hold back the next run.
+        const locks = await runRestic(await openRepository(getDb()), ["list", "locks", "--no-lock"]);
+        expect(locks.stdout.trim()).toBe("");
+        // A stopped worker claims nothing more.
+        expect(await executeNext(getDb(), stop.signal)).toBe(false);
+      }
+    } finally {
+      process.env.PG_DUMP_BINARY = fast;
+      resetConfigForTests();
+    }
   });
 
   it("passes the database settings to pg_dump in the environment, decoded", () => {

@@ -1,4 +1,3 @@
-import { rm } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
 import type { SourceTest } from "@backups/shared/api/sources";
 import type { DbOrTx } from "../db/client";
@@ -7,10 +6,15 @@ import { conflict } from "../http/errors";
 import { audit } from "../core/audit";
 import type { Actor } from "../auth/principal";
 import { activeRunOf, createRun, lockClaims } from "../runs/service";
-import { repositoryUrl, sourceTag } from "../restic/restic";
+import { partialTag, repositoryUrl, sourceTag } from "../restic/restic";
 import { openRepository, readTarget } from "../target/target";
 import { queueForget } from "../worker/maintenance";
-import { stagingDir, testDrive } from "./google-drive";
+import { testGithub } from "./github";
+import { testGmail } from "./gmail";
+import { testDrive } from "./google-drive";
+import { testHubSpot } from "./hubspot";
+import { testNotion } from "./notion";
+import { removeOutline } from "./outline";
 import { testPersonio } from "./personio";
 import { testS3Bucket } from "./s3-bucket";
 import { getSourceRow } from "./service";
@@ -34,13 +38,13 @@ export async function deleteSource(db: DbOrTx, id: string, snapshots: "keep" | "
       .limit(1);
     if (running) throw conflict("A backup of this source is running. Cancel it first.", "run_active");
     await tx.delete(sources).where(eq(sources.id, id));
-    // The next upkeep forgets the snapshots (it may wait for the repository).
-    if (snapshots === "forget") {
-      const target = await readTarget(tx);
-      if (target) await queueForget(tx, sourceTag(id), repositoryUrl(target));
-    }
+    // The next upkeep forgets the snapshots (it may wait for the repository), and always
+    // those of an unfinished backup in parts, which no source's series shows.
+    const target = await readTarget(tx);
+    if (target && snapshots === "forget") await queueForget(tx, sourceTag(id), repositoryUrl(target));
+    if (target && row.kind !== "app") await queueForget(tx, partialTag(id), repositoryUrl(target));
   });
-  await rm(stagingDir(id), { recursive: true, force: true }).catch(() => undefined);
+  await removeOutline(id).catch(() => undefined);
   await audit(db, actor, {
     action: "source.delete",
     entityType: "source",
@@ -73,8 +77,12 @@ export async function startBackup(db: DbOrTx, id: string, actor: Actor) {
 export async function testSource(db: DbOrTx, id: string): Promise<SourceTest> {
   const row = await getSourceRow(db, id);
   if (row.kind === "google_drive") return testDrive(row);
+  if (row.kind === "gmail") return testGmail(row);
+  if (row.kind === "notion") return testNotion(row);
   if (row.kind === "personio") return testPersonio(row);
   if (row.kind === "s3_bucket") return testS3Bucket(row);
+  if (row.kind === "github") return testGithub(row);
+  if (row.kind === "hubspot") return testHubSpot(row);
   const seen = row.agentLastSeenAt;
   const fresh = seen && Date.now() - seen.getTime() < 10 * 60_000;
   return {

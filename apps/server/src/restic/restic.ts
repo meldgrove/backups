@@ -26,10 +26,19 @@ export type Repository = {
   password: string;
 };
 
-/** The host name in every snapshot, so that retention never depends on the container's name. */
+/**
+ * Keep new snapshots independent of container names. Older snapshots may
+ * have another host, so retention groups by source tag alone.
+ */
 export const SNAPSHOT_HOST = "meldgrove-backups";
 
 export const sourceTag = (sourceId: string) => `source:${sourceId}`;
+/**
+ * The snapshots in between of a backup that downloads in several parts (its
+ * first, for example): each holds the parts so far. Never a source's
+ * snapshot; the backup forgets them once its snapshot is saved.
+ */
+export const partialTag = (sourceId: string) => `partial:${sourceId}`;
 export const SELF_TAG = "source:self";
 
 /** A failed restic command. `message` is safe to show admins (no secrets). */
@@ -101,6 +110,8 @@ type RunOptions = {
   signal?: AbortSignal;
   /** Called for each stdout line (JSON messages with --json). */
   onLine?: (line: string) => void;
+  /** Called for each stderr line (restic's JSON errors with --json). */
+  onErrorLine?: (line: string) => void;
   /** Keep stdout (default: true; false for large outputs read through onLine). */
   collect?: boolean;
   env?: Record<string, string>;
@@ -131,6 +142,7 @@ function collectOutput(child: ChildProcessWithoutNullStreams, options: RunOption
   let stdout = "";
   let stderr = "";
   let partial = "";
+  let partialError = "";
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
@@ -145,11 +157,18 @@ function collectOutput(child: ChildProcessWithoutNullStreams, options: RunOption
   child.stderr.on("data", (chunk: string) => {
     // Keep the end: the reason of a failure is in the last lines.
     stderr = (stderr + chunk).slice(-20_000);
+    if (options.onErrorLine) {
+      partialError += chunk;
+      const lines = partialError.split("\n");
+      partialError = lines.pop() ?? "";
+      for (const line of lines) if (line.trim()) options.onErrorLine(line);
+    }
   });
   const done = new Promise<RunResult>((resolve, reject) => {
     child.once("error", reject);
     child.once("close", (code) => {
       if (options.onLine && partial.trim()) options.onLine(partial);
+      if (options.onErrorLine && partialError.trim()) options.onErrorLine(partialError);
       resolve({ code, stdout, stderr });
     });
   });
@@ -233,6 +252,8 @@ export type BackupResult = {
   /** Items restic could not read (exit code 3): the snapshot exists without them. */
   incomplete: boolean;
   errors: string[];
+  /** The paths of the items restic could not read. */
+  unreadable: string[];
 };
 
 function statsOf(summary: Summary): RunStats {
@@ -245,10 +266,14 @@ function statsOf(summary: Summary): RunStats {
   };
 }
 
-/** Reads restic's JSON messages of a backup: the summary and per-item errors. */
-function backupReader() {
+/**
+ * Reads restic's JSON messages of a backup: the summary and per-item errors.
+ * `onRead` gets each file restic read (new or changed, with --verbose).
+ */
+function backupReader(onRead?: (file: string) => void) {
   let summary: Summary | null = null;
   const errors: string[] = [];
+  const unreadable: string[] = [];
   return {
     onLine(line: string) {
       let message: Record<string, unknown>;
@@ -258,6 +283,16 @@ function backupReader() {
         return;
       }
       if (message.message_type === "summary") summary = message as Summary;
+      if (
+        onRead &&
+        message.message_type === "verbose_status" &&
+        (message.action === "new" || message.action === "modified") &&
+        typeof message.item === "string" &&
+        !message.item.endsWith("/")
+      ) {
+        onRead(message.item);
+      }
+      if (message.message_type === "error" && typeof message.item === "string") unreadable.push(message.item);
       if (message.message_type === "error" && errors.length < 200) {
         const error = message.error as { message?: unknown } | string | undefined;
         const text = typeof error === "string" ? error : String(error?.message ?? "unknown error");
@@ -272,6 +307,7 @@ function backupReader() {
           stats: statsOf(summary),
           incomplete: code === EXIT.incomplete,
           errors,
+          unreadable,
         };
       }
       if (code === EXIT.interrupted) throw new ResticError("The backup was stopped", code);
@@ -295,18 +331,68 @@ const backupArgs = (tag: string) => [
   "30m",
 ];
 
-/** Backs up a directory (a local copy of Google Drive or Personio). */
-export async function backupDirectory(
+/**
+ * Backs up a source's local copy, an outline (sources/outline.ts): with
+ * `parent`, restic takes each file whose size and time match the parent
+ * snapshot from it, without reading the file. Inode and ctime do not count:
+ * emptying a file changes both. Without a parent, every file holds its
+ * content and restic reads them all (it would otherwise pick a parent of its
+ * own). `onRead` gets each file restic read.
+ */
+export async function backupOutlineDirectory(
   repository: Repository,
-  options: { tag: string; directory: string; signal?: AbortSignal },
+  options: {
+    tag: string;
+    directory: string;
+    parent: string | null;
+    onRead: (file: string) => void;
+    signal?: AbortSignal;
+  },
 ): Promise<BackupResult> {
-  const reader = backupReader();
-  const result = await runRestic(repository, [...backupArgs(options.tag), options.directory], {
-    signal: options.signal,
-    onLine: reader.onLine,
-    collect: false,
-  });
+  const reader = backupReader(options.onRead);
+  const result = await runRestic(
+    repository,
+    [
+      ...backupArgs(options.tag),
+      "--verbose",
+      "--ignore-inode",
+      "--ignore-ctime",
+      ...(options.parent ? ["--parent", options.parent] : ["--force"]),
+      options.directory,
+    ],
+    { signal: options.signal, onLine: reader.onLine, onErrorLine: reader.onLine, collect: false },
+  );
   return reader.result(result.code, result.stderr);
+}
+
+/**
+ * Moves a snapshot from one tag to another. restic saves it anew under
+ * another ID, which comes back.
+ */
+export async function publishSnapshot(
+  repository: Repository,
+  id: string,
+  from: string,
+  to: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const result = await runOrThrow(
+    repository,
+    ["tag", "--json", "--retry-lock", "30m", "--add", to, "--remove", from, id],
+    "The snapshot could not be tagged",
+    { signal },
+  );
+  for (const line of result.stdout.split("\n")) {
+    try {
+      const message = JSON.parse(line) as { message_type?: unknown; new_snapshot_id?: unknown };
+      if (message.message_type === "changed" && typeof message.new_snapshot_id === "string") {
+        return message.new_snapshot_id;
+      }
+    } catch {
+      // Not a JSON line.
+    }
+  }
+  throw new ResticError("The snapshot could not be tagged: restic reported no new snapshot", result.code);
 }
 
 /** Backs up the output of a command (this app's pg_dump), as one file; no snapshot when the command fails. */
@@ -420,12 +506,14 @@ export type SnapshotInfo = {
   files: number | null;
 };
 
+/** The snapshots with the tag (any of the tags), newest first; all without one. */
 export async function listSnapshots(
   repository: Repository,
-  tag?: string,
+  tag?: string | string[],
   signal?: AbortSignal,
 ): Promise<SnapshotInfo[]> {
-  const args = ["snapshots", "--json", "--no-lock", ...(tag ? ["--tag", tag] : [])];
+  const tags = tag === undefined ? [] : Array.isArray(tag) ? tag : [tag];
+  const args = ["snapshots", "--json", "--no-lock", ...tags.flatMap((item) => ["--tag", item])];
   const timeout = AbortSignal.timeout(300_000);
   const result = await runOrThrow(repository, args, "The snapshots could not be listed", {
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -484,22 +572,36 @@ export function dumpSnapshot(
   return { stream: child.stdout, done };
 }
 
-/** Applies a source's retention (restic forget), per tag; the newest snapshot always stays. */
+/**
+ * Applies a source's retention, per tag; the newest snapshot always stays.
+ * restic picks the snapshots in a dry run; `beforeForget` learns their IDs
+ * before they are forgotten. Returns the IDs.
+ */
 export async function forgetByPolicy(
   repository: Repository,
-  options: { tag: string; retention: Retention; signal?: AbortSignal },
-) {
+  options: {
+    tag: string;
+    retention: Retention;
+    signal?: AbortSignal;
+    beforeForget?: (ids: string[]) => Promise<void>;
+  },
+): Promise<string[]> {
   const { retention } = options;
-  await runOrThrow(
+  const result = await runOrThrow(
     repository,
     [
       "forget",
+      "--dry-run",
+      "--no-lock",
+      "--json",
       "--tag",
       options.tag,
       "--group-by",
       "tags",
       "--keep-last",
-      "1",
+      String(Math.max(1, retention.last)),
+      "--keep-hourly",
+      String(retention.hourly),
       "--keep-daily",
       String(retention.daily),
       "--keep-weekly",
@@ -508,12 +610,15 @@ export async function forgetByPolicy(
       String(retention.monthly),
       "--keep-yearly",
       String(retention.yearly),
-      "--retry-lock",
-      "30m",
     ],
     "Old snapshots could not be removed",
     { signal: options.signal },
   );
+  const groups = JSON.parse(result.stdout.trim() || "[]") as { remove?: { id: string }[] | null }[];
+  const ids = groups.flatMap((group) => (group.remove ?? []).map((snapshot) => snapshot.id));
+  await options.beforeForget?.(ids);
+  await forgetSnapshots(repository, ids, options.signal);
+  return ids;
 }
 
 /** Forgets the given snapshots (a deleted source's); the next prune removes their data. */
@@ -535,20 +640,55 @@ export async function prune(repository: Repository, signal?: AbortSignal) {
   });
 }
 
-/** Checks the repository's structure, and with `readData` (e.g. "5%") reads and verifies that share of the data. */
+/**
+ * Removes stale locks (`restic unlock`): locks that no running restic holds.
+ * restic renews its locks every 5 minutes, so a lock older than 30 minutes,
+ * or one of this host whose process ended, is stale; live locks stay. A
+ * stale lock never goes away by itself: every command that needs the
+ * repository to itself (tag, forget, prune) would wait for it and fail.
+ * Returns how many locks it removed.
+ */
+export async function removeStaleLocks(repository: Repository, signal?: AbortSignal): Promise<number> {
+  const timeout = AbortSignal.timeout(120_000);
+  const result = await runOrThrow(repository, ["unlock"], "Stale locks could not be removed", {
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+  return Number(/successfully removed (\d+) lock/.exec(result.stdout)?.[1] ?? 0);
+}
+
+/** The pack files that `restic check` reports as listed in the index but missing from the bucket. */
+export function parseMissingPacks(output: string): string[] {
+  return [...new Set([...output.matchAll(/pack ([0-9a-f]{64}): does not exist/g)].map((match) => match[1]!))];
+}
+
+/**
+ * Checks the repository's structure, and with `readData` (e.g. "5%") reads and verifies that share of the data.
+ * `missingPacks`: the pack files the index lists but the bucket does not have.
+ */
 export async function checkRepository(
   repository: Repository,
   options: { readData?: string; signal?: AbortSignal } = {},
-): Promise<{ ok: boolean; message: string | null }> {
+): Promise<{ ok: boolean; message: string | null; missingPacks: string[] }> {
   const args = [
     "check",
     "--retry-lock",
     "2h",
     ...(options.readData ? [`--read-data-subset=${options.readData}`] : []),
   ];
-  const result = await runRestic(repository, args, { signal: options.signal });
-  if (result.code === 0) return { ok: true, message: null };
-  return { ok: false, message: errorLine(result.stderr, `restic check exited with ${result.code}`) };
+  // Collected line by line: restic reports missing packs first, and later errors can push them out of `stderr`.
+  const missingPacks = new Set<string>();
+  const collect = (line: string) => parseMissingPacks(line).forEach((id) => missingPacks.add(id));
+  const result = await runRestic(repository, args, {
+    signal: options.signal,
+    onLine: collect,
+    onErrorLine: collect,
+  });
+  if (result.code === 0) return { ok: true, message: null, missingPacks: [] };
+  return {
+    ok: false,
+    message: errorLine(result.stderr, `restic check exited with ${result.code}`),
+    missingPacks: [...missingPacks],
+  };
 }
 
 /** The repository's size in the bucket (after deduplication and compression) and its snapshot count. */

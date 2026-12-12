@@ -1,10 +1,12 @@
 import { mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_RETENTION } from "@backups/shared/api/schedule";
 import { getDb } from "../db/client";
-import { backupDirectory, listSnapshots, sourceTag } from "../restic/restic";
+import { sources } from "../db/schema";
+import { backupOutlineDirectory, listSnapshots, sourceTag } from "../restic/restic";
 import { openRepository } from "../target/target";
 import { forgetDeletedSources } from "../worker/maintenance";
 import { createUser, request, resetDatabase, setUpTarget, testApp } from "../test/helpers";
@@ -21,6 +23,44 @@ const KEY = JSON.stringify({
 
 describe("sources", () => {
   beforeEach(resetDatabase);
+
+  it("keeps a custom retention and reads one saved before the last and hourly counts as 0", async () => {
+    const admin = await createUser();
+    const retention = { last: 5, hourly: 24, daily: 7, weekly: 0, monthly: 0, yearly: 0 };
+    const created = await request("POST", "/api/v1/sources", {
+      userId: admin.id,
+      body: { kind: "app", name: "Tickets", schedule: { type: "hourly", every: 1, minute: 0 }, retention },
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.source.retention).toEqual(retention);
+    const id = created.body.source.id as string;
+
+    // A body without them (an earlier command line script) keeps 0 of each.
+    const earlierBody = { daily: 14, weekly: 8, monthly: 12, yearly: 0 };
+    const changed = await request("PUT", `/api/v1/sources/${id}`, {
+      userId: admin.id,
+      body: { kind: "app", name: "Tickets", schedule, retention: earlierBody },
+    });
+    expect(changed.status).toBe(200);
+    expect(changed.body.retention).toEqual(DEFAULT_RETENTION);
+
+    // A row the previous version saved has neither.
+    await getDb().update(sources).set({ retention: earlierBody }).where(eq(sources.id, id));
+    const read = await request("GET", `/api/v1/sources/${id}`, { userId: admin.id });
+    expect(read.body.retention).toEqual(DEFAULT_RETENTION);
+
+    const nothing = await request("PUT", `/api/v1/sources/${id}`, {
+      userId: admin.id,
+      body: {
+        kind: "app",
+        name: "Tickets",
+        schedule,
+        retention: { last: 0, hourly: 0, daily: 0, weekly: 0, monthly: 0, yearly: 0 },
+      },
+    });
+    expect(nothing.status).toBe(422);
+    expect(nothing.body.error.fields).toHaveProperty(["retention.daily"]);
+  });
 
   it("checks each kind's settings and never answers with secrets", async () => {
     const admin = await createUser();
@@ -122,6 +162,115 @@ describe("sources", () => {
     expect(kindChange.status).toBe(422);
   });
 
+  it("saves the files a source skips, and reads none for a source saved before", async () => {
+    const admin = await createUser();
+    const skip = {
+      videos: true,
+      fileTypes: [".PSD"],
+      folders: ["Marketing / Raw footage"],
+      largerThan: 1024,
+    };
+    const s3 = await request("POST", "/api/v1/sources", {
+      userId: admin.id,
+      body: {
+        kind: "s3_bucket",
+        name: "Media",
+        schedule,
+        retention: DEFAULT_RETENTION,
+        config: {
+          endpoint: "https://s3.example.org",
+          region: "",
+          bucket: "media",
+          prefix: "",
+          accessKeyId: "MEDIAREAD",
+          skip,
+        },
+        secrets: { secretAccessKey: "media-secret" },
+      },
+    });
+    expect(s3.status).toBe(201);
+    expect(s3.body.source.config.skip).toEqual({
+      videos: true,
+      fileTypes: ["psd"],
+      folders: ["Marketing/Raw footage"],
+      largerThan: 1024,
+    });
+    const badFolder = await request("PUT", `/api/v1/sources/${s3.body.source.id}`, {
+      userId: admin.id,
+      body: { ...s3.body.source, config: { ...s3.body.source.config, skip: { folders: ["ok", "a/../b"] } } },
+    });
+    expect(badFolder.status).toBe(422);
+    expect(badFolder.body.error.fields).toHaveProperty(["config.skip.folders.1"]);
+
+    const notion = await request("POST", "/api/v1/sources", {
+      userId: admin.id,
+      body: {
+        kind: "notion",
+        name: "Wiki",
+        schedule,
+        retention: DEFAULT_RETENTION,
+        config: { skip: { videos: true, fileTypes: ["zip"] } },
+        secrets: { token: "ntn_example_1234" },
+      },
+    });
+    expect(notion.body.source.config).toEqual({
+      skip: { videos: true, fileTypes: ["zip"] },
+      tokenHint: "…1234",
+    });
+
+    // Rows the previous version saved have no settings for it: they skip nothing.
+    await getDb().update(sources).set({ config: {} }).where(eq(sources.id, notion.body.source.id));
+    const { skip: _, ...before } = s3.body.source.config as Record<string, unknown>;
+    await getDb().update(sources).set({ config: before }).where(eq(sources.id, s3.body.source.id));
+    const list = await request("GET", "/api/v1/sources", { userId: admin.id });
+    const byName = Object.fromEntries(
+      (list.body.items as { name: string; config: { skip: unknown } }[]).map((item) => [item.name, item]),
+    );
+    expect(byName.Wiki!.config.skip).toEqual({ videos: false, fileTypes: [] });
+    expect(byName.Media!.config.skip).toEqual({
+      videos: false,
+      fileTypes: [],
+      folders: [],
+      largerThan: null,
+    });
+  });
+
+  it("saves a GitHub source of an organization, and reads one saved before as its repositories", async () => {
+    const admin = await createUser();
+    const body = {
+      kind: "github",
+      name: "Code",
+      schedule,
+      retention: DEFAULT_RETENTION,
+      config: { organization: "https://github.com/acme", repositories: ["acme/site"] },
+      secrets: { token: "github-token-1234" },
+    };
+    const created = await request("POST", "/api/v1/sources", { userId: admin.id, body });
+    expect(created.status).toBe(201);
+    expect(created.body.source.config).toEqual({
+      organization: "acme",
+      repositories: [],
+      tokenHint: "…1234",
+    });
+    const stored = await getDb().select().from(sources).where(eq(sources.id, created.body.source.id));
+    expect(stored[0]!.config).toEqual({ organization: "acme", repositories: [] });
+
+    const none = await request("PUT", `/api/v1/sources/${created.body.source.id}`, {
+      userId: admin.id,
+      body: { ...body, config: { organization: null, repositories: [] } },
+    });
+    expect(none.status).toBe(422);
+    expect(none.body.error.fields).toHaveProperty(["config.repositories"]);
+
+    // A row the previous version saved names its repositories only.
+    await getDb()
+      .update(sources)
+      .set({ config: { repositories: ["acme/site"] } })
+      .where(eq(sources.id, created.body.source.id));
+    const read = await request("GET", `/api/v1/sources/${created.body.source.id}`, { userId: admin.id });
+    expect(read.body.config).toEqual({ organization: null, repositories: ["acme/site"], tokenHint: "…1234" });
+  });
+
   it("replaces an agent token: the old one stops working", async () => {
     const admin = await createUser();
     const created = await request("POST", "/api/v1/sources", {
@@ -163,7 +312,12 @@ describe("sources", () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "backups-source-"));
     await writeFile(path.join(directory, "a.txt"), "hello");
     for (const id of [keep.body.source.id, forget.body.source.id]) {
-      await backupDirectory(repository, { tag: sourceTag(id), directory });
+      await backupOutlineDirectory(repository, {
+        tag: sourceTag(id),
+        directory,
+        parent: null,
+        onRead: () => undefined,
+      });
     }
     // That snapshot holds no backup.tar (it is a folder): restic dump fails, and so does the download.
     const [snapshot] = await listSnapshots(repository, sourceTag(keep.body.source.id));

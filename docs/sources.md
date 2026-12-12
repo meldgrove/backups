@@ -3,9 +3,11 @@
 What Meldgrove Backups backs up, and how to connect it. Add a source under
 **Sources → Add source**. Each source has its own schedule (every few
 hours, daily or weekly, in the server's time zone `TZ`) and its own
-retention (the newest snapshot of each of the last N days, weeks, months and
-years; the newest snapshot always stays). **Test** checks the connection,
-**Back up now** starts a backup at once. On the server, `cli settings` adds
+retention: the last N snapshots, and the newest snapshot of each of the last
+N hours, days, weeks, months and years; the newest snapshot always stays.
+For a source backed up every few hours, the upkeep can remove snapshots
+taken on the same day; set Snapshots or Hours to keep more.
+**Test** checks the connection, **Back up now** starts a backup at once. On the server, `cli settings` adds
 and changes sources without a browser ([below](#from-the-command-line)).
 
 ## Meldgrove apps
@@ -35,22 +37,29 @@ bucket.
    image, and the volumes it sees. **Back up now** runs the first backup.
 
 **The agent's user.** Run the agent as the app's user (`user:` of the
-`backup-agent` service, as the app's compose file sets it). Reimbursements
-needs `user: "10001:10001"`, because its private folders are readable only
-by their owner (`0700`). A folder the agent cannot read fails the backup.
+agent's service). An app that keeps private folders readable only by their
+owner (`0700`) needs it, such as `user: "10001:10001"`. A folder the agent
+cannot read fails the backup.
 
-**Keys a restore needs.** The app's compose file sets `APP_SECRETS` on the
-agent: the names of the settings in the app's `.env` that a restore needs,
-such as `ENCRYPTION_KEY`. The agent reports the names, never the values; the
-source page and the recovery kit list them. The backups do not hold these
-keys: keep a copy of the app's `.env` apart from its server, with the
-recovery kit.
+**Keys a restore needs.** The agent's `APP_SECRETS` names the settings in
+the app's `.env` that a restore needs, such as `ENCRYPTION_KEY`. The agent
+reports the names, never the values; the source page and the recovery kit
+list them. The backups do not hold these keys: keep a copy of the app's
+`.env` apart from its server, with the recovery kit.
 
-**Schedule and updates.** A backup of an app should finish before the app's
-automatic update window (`UPDATE_WINDOW` in the app's `.env`): automatic
-updates run database migrations without anyone present, and a fresh backup
-is the way back. The update window of Backups itself must lie outside all
-backup times ([Automatic updates](deployment.md#automatic-updates)).
+**Restarts.** A restart of Backups' `web` or of the agent during a backup
+ends the upload; the backup is then queued again, and the agent sends it
+again from the beginning at its next poll
+([Upgrades](deployment.md#upgrades)). After a crash of either, only a
+scheduled backup is queued again, once. Schedule an app's backup before the
+times its own updates run database migrations: a fresh backup is the way
+back.
+
+**Existing agents.** An agent already configured with a legacy `bkp_` token
+keeps working with its original source and database. Backups checks the
+entire token against the stored hash. New and replacement tokens use
+`mgb_`. When switching to the Meldgrove agent, replace the token and
+update the agent together, then verify the source with `backup-agent check`.
 
 The token belongs to the source; **New token** replaces it (the old one
 stops working at once). Each snapshot holds one file, `backup.tar`:
@@ -63,11 +72,11 @@ source.
 ## Google Drive
 
 For Google Workspace. A service account acts, with domain-wide delegation,
-as a Workspace user with read-only access to Drive, and copies a shared
-drive or a set of folders into the app's local copy (`/data/staging`). Each
-run copies only what changed; restic then saves the copy as a snapshot.
-Google Docs, Sheets, Slides and Drawings are saved as `.docx`, `.xlsx`,
-`.pptx` and `.svg`.
+as a Workspace user with read-only access to Drive, and lists a shared
+drive, a set of folders, or all shared drives the user is a member of. Each
+run downloads only what is new or changed
+([below](#how-large-sources-fit)). Google Docs, Sheets, Slides and Drawings
+are saved as `.docx`, `.xlsx`, `.pptx` and `.svg`.
 
 1. **Service account:** in the [Google Cloud console](https://console.cloud.google.com),
    in a project of your organization, enable the Google Drive API, create a
@@ -79,30 +88,45 @@ Google Docs, Sheets, Slides and Drawings are saved as `.docx`, `.xlsx`,
    `https://www.googleapis.com/auth/drive.readonly`.
 3. **The user to act as:** a Workspace user that sees what to back up, for
    example a dedicated `backup@example.org`, a member (Viewer is enough) of
-   the shared drive, or with the folders shared with it.
+   the shared drives, or with the folders shared with it.
 4. In Backups, add a source of the kind **Google Drive**: the user's
-   address, either the shared drive's ID or the folders' IDs (the last part
-   of their address, `drive.google.com/drive/folders/<id>`) with a name for
-   each, and the JSON key.
-5. **Test** checks access and counts the files. The first backup checks that
-   the data volume has room for the copy, and refuses otherwise.
+   address, what to back up (the shared drive's ID; the folders' IDs, the
+   last part of their address, `drive.google.com/drive/folders/<id>`, with
+   a name for each; or all shared drives), and the JSON key.
+5. **Test** checks access and counts the files.
+6. Optional: under **Skip files**, leave out videos, other file types,
+   folders or large files ([below](#skip-files)).
 
-Files that cannot be copied (for example a Google document larger than
+**All shared drives** backs up every shared drive the user is a member of,
+each in a folder named after the drive (`Finance`, and `Finance 2` for a
+second drive of that name). Each run lists the drives again: a drive the
+user joins is backed up from the next run on, and a drive the user leaves
+(or that is deleted) is no longer in new snapshots; older snapshots keep it
+until the retention forgets them. A renamed drive is downloaded again under
+its new name. When the user is a member of no shared drive, the run fails,
+so a wrong user never saves an empty snapshot. A Workspace admin is not a
+member of every drive: add the backup user to each shared drive to back up
+(Viewer is enough).
+
+Drive allows several files of one name in a folder. Each of them is backed
+up with its Drive ID in its name: `minutes (1AbC…).docx`, so it can be
+found in Drive (`drive.google.com/file/d/<id>`). The files of folders of
+one name are backed up together, in one folder. Files Google flags as
+malware or spam are backed up too when the user is a manager of the shared
+drive; otherwise Google refuses them and the run ends with a warning.
+
+Files that cannot be downloaded (for example a Google document larger than
 Google's export limit) are listed in the run's log, and the run ends with a
-warning; the rest is saved. When Google refuses the whole copy (wrong key,
-missing delegation), the run fails and saves nothing, so an old copy is
-never saved as if it were new. Whether Google's export limit of 10 MB
-applies to rclone's way of exporting is not verified.
-
-Why the local copy: the size of a drive is not known in advance, and the
-copy lets each run fetch only what changed. It needs as much disk space as
-the drive holds. The copy is not encrypted on the app's server; the
-snapshots in the bucket are.
+warning; the snapshot holds their earlier version, if there is one. When
+Google refuses the listing (wrong key, missing delegation, a folder that
+cannot be read), the run fails and saves nothing, so an old state is never
+saved as if it were current. Whether Google's export limit of 10 MB applies
+to rclone's way of exporting is not verified.
 
 ## Personio
 
 Every person with every attribute the API credential may read, and each
-person's documents. Each run writes:
+person's documents. Each run saves:
 
 | File                                        | Content                                                                             |
 | ------------------------------------------- | ----------------------------------------------------------------------------------- |
@@ -121,8 +145,8 @@ person's documents. Each run writes:
 3. **Test** counts the people and checks that documents can be listed.
 
 People come from Personio's API v1, documents from its Document Management
-API v2, which Personio calls beta. Documents already in the copy are not
-downloaded again. Documents that cannot be downloaded (for example marked
+API v2, which Personio calls beta. Documents already in a snapshot are not
+downloaded again ([below](#how-large-sources-fit)). Documents that cannot be downloaded (for example marked
 unsafe by Personio's virus scan) are listed in the run's log, and the run
 ends with a warning. Documents of Personio Payroll and DATEV are not
 available through the API.
@@ -138,16 +162,13 @@ once their lock ends.
 ## S3 bucket
 
 The objects of an S3-compatible bucket (Hetzner Object Storage, AWS S3,
-MinIO, RustFS, …), or of one folder in it. For example the originals of
-Meldgrove Library: with `STORAGE_DRIVER=s3` (the default of its compose
-file), Library keeps the uploaded files in a bucket, which its backup agent
-does not see, and Library's deployment guide asks for a second copy of that
-bucket. Back up Library's bucket with this source, and its database with an
-app source.
+MinIO, RustFS, …), or of one folder in it. For example the uploads of an
+app that keeps its files in a bucket, which its backup agent does not see:
+back up the bucket with this source, and the app's database with an app
+source.
 
-rclone copies the objects into Backups' local copy (`/data/staging`); each
-run fetches only the objects whose size or upload time changed. restic then
-saves the copy as a snapshot.
+rclone lists the bucket; each run downloads only the objects whose size or
+upload time changed ([below](#how-large-sources-fit)).
 
 1. **A key that may only read the bucket:** list and read its objects
    (`s3:ListBucket`, `s3:GetObject`); Backups never writes to it. Hetzner's
@@ -159,18 +180,352 @@ saves the copy as a snapshot.
    one, the bucket's name, optionally a folder in it (only the objects under
    it), and the key. The secret key is stored encrypted and never shown
    again.
-3. **Test** counts the objects and their size. The first backup checks that
-   the data volume has room for the copy, and refuses otherwise.
+3. **Test** counts the objects and their size.
+4. Optional: under **Skip files**, leave out videos, other file types,
+   folders or large objects ([below](#skip-files)).
 
-Objects that cannot be copied are listed in the run's log, and the run ends
-with a warning; the rest is saved. When the bucket refuses the whole copy
-(wrong key, missing bucket), the run fails and saves nothing, so an old copy
-is never saved as if it were new. A folder that does not exist counts as
-empty: **Test** then says that it found no objects.
+Objects that cannot be downloaded are listed in the run's log, and the run
+ends with a warning; the snapshot holds their earlier version, if there is
+one. When the bucket refuses the listing (wrong key, missing bucket), the
+run fails and saves nothing, so an old state is never saved as if it were
+current. A folder that does not exist counts as empty: **Test** then says
+that it found no objects.
 
-Like Google Drive, the copy needs as much disk space as the bucket holds,
-and it is not encrypted on Backups' server; the snapshots in the target
-are.
+## GitHub
+
+Repositories on GitHub, each with every branch, tag and pull request, and
+their wikis: every repository of an organization that is not archived, or
+the repositories you name. git lists each repository's refs; each run clones only the
+repositories whose refs changed, and saves each as one
+[git bundle](https://git-scm.com/docs/git-bundle) that `git clone` restores
+([below](#how-large-sources-fit)):
+
+| File                         | Content                                                   |
+| ---------------------------- | --------------------------------------------------------- |
+| `<owner>/<name>.bundle`      | The repository: every branch, tag and pull request's refs |
+| `<owner>/<name>.wiki.bundle` | Its wiki, when it has pages                               |
+
+A repository holds the code and its history, nothing else: issues, pull
+request reviews and comments, releases and their files, and the settings
+are not backed up. Files in Git LFS are not either: the bundle holds their
+pointers only.
+
+1. **A read-only token:** in GitHub under Settings → Developer settings →
+   Personal access tokens, create a fine-grained token for the
+   repositories' owner (an organization may have to approve it), with
+   access to all its repositories (for an organization's repositories) or
+   only these repositories, and the repository permissions
+   **Contents: Read-only** and **Metadata: Read-only**. A fine-grained
+   token belongs to one owner: for repositories of several owners, add a
+   source per owner. A classic token with the `repo` scope works for all
+   of them, but it may also write. Tokens expire: enter a new one in the
+   source before the old one does.
+2. In Backups, add a source of the kind **GitHub**, choose what to back up,
+   and enter the token. The token is stored encrypted and never shown
+   again.
+   - **All active repositories of an organization:** the organization's
+     name as in its address (`acme` for `https://github.com/acme`). Each
+     run and **Test** ask GitHub's API for the organization's repositories,
+     so a new one is backed up from the next run on. Archived repositories
+     are left out: a repository that is archived later leaves the next
+     snapshot, and older snapshots keep it until the retention forgets
+     them. A repository that the list no longer shows without being
+     archived (deleted, moved to another owner, or out of the token's
+     reach) keeps its last backup: the run ends with a warning, and
+     **Test** names it. A new fine-grained token that waits for the
+     organization's approval sees only public repositories. When the
+     organization has no active repository, or GitHub does not list it,
+     the run fails and saves nothing.
+   - **Selected repositories:** one per line as `owner/name` (at most 200;
+     a pasted address such as `https://github.com/acme/website` works too).
+3. **Test** checks every repository and its wiki, and shows the size
+   GitHub reports and how many archived repositories it leaves out.
+
+A repository counts as changed when one of its refs does: a push, a new
+branch or tag, new commits in a pull request. GitHub's merge refs of pull
+requests (`refs/pull/<n>/merge`), which GitHub computes again now and then,
+do not count and are not backed up. A changed repository is cloned whole (a
+mirror clone under `/data/outline/<source id>/git`, removed after the run)
+and bundled into the copy. The bundles of a part stay on the data volume
+until its snapshot is saved, so a run needs free room for one part's
+bundles plus the clone being built: at least about twice the largest
+repository. A repository whose size GitHub does not say, and a wiki, is
+downloaded in a part of its own ([below](#how-large-sources-fit)).
+
+A repository that cannot be listed (deleted, renamed, or out of the
+token's reach) is named in the run's log, the run ends with a warning, and
+the snapshot keeps its last bundle. When none can be listed (a wrong or
+expired token), the run fails and saves nothing. A repository without
+commits has nothing to back up: its runs end with a warning until it has
+one. A wiki without pages counts as no wiki, and so does a wiki the token
+cannot read: GitHub answers both alike. A wiki that the last snapshot holds
+and that answers so now (deleted, or out of the token's reach) is kept: the
+run ends with a warning, and the snapshot keeps its last bundle. Whether a
+fine-grained token reads the wiki of a private repository is not verified;
+**Test** shows how many wikis it found.
+
+## HubSpot
+
+The CRM of a HubSpot account: contacts, companies, deals and tickets, and
+the activities on their timelines (calls, emails, meetings, notes and
+tasks), each with every property (also the sensitive ones the key may
+read); the associations between them, with their labels; the owners, the
+pipelines of deals and tickets, and each object's property definitions.
+Each run saves:
+
+| File                                                            | Content                                                                                                                                                     |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<object>/records-<ID>.ndjson`                                  | The records from that ID on, sorted by ID, at most 5,000 per file; one JSON object per line: `id`, `createdAt`, `updatedAt` and the properties with a value |
+| `associations/<from>-<to>/from-<ID>.ndjson`                     | For each record, the records associated with it, with each association's type and label                                                                     |
+| `associations/<from>-<to>/labels.json`                          | The pair's association types and labels, in both directions                                                                                                 |
+| `properties/<object>.json`                                      | The object's property definitions: names, labels, types, options                                                                                            |
+| `owners.json`, `pipelines/deals.json`, `pipelines/tickets.json` | The owners (also deactivated ones); the pipelines with their stages                                                                                         |
+| `export.json`                                                   | When, which account, how many records                                                                                                                       |
+
+1. In HubSpot, as a super admin (or a user with the Developer tools
+   access permission), create a service key (**Development** → **Keys** →
+   **Service keys** → **Create service key**) with these read scopes and
+   no others:
+   - `crm.objects.contacts.read`, `crm.objects.companies.read`,
+     `crm.objects.deals.read` and `crm.objects.tickets.read`: the records;
+   - `crm.schemas.contacts.read`, `crm.schemas.companies.read`,
+     `crm.schemas.deals.read`: the property definitions;
+   - `crm.objects.owners.read`: the owners;
+   - `sales-email-read`: the content of emails;
+   - for the values of sensitive properties (Sensitive Data, on
+     _Enterprise_ accounts), also `crm.objects.<object>.sensitive.read`
+     and `crm.objects.<object>.highly_sensitive.read` for `contacts`,
+     `companies`, `deals` and `tickets`.
+
+   Calls, meetings, notes and tasks are read with the contacts scope.
+   Whether an account asks for more is not verified: when HubSpot refuses
+   an object, the run's log names the scope it asks for.
+
+2. Copy the key (on its page: **Show**, then **Copy**).
+3. In Backups, add a source of the kind **HubSpot** with the key as the
+   access token. It is stored encrypted and never shown again.
+4. **Test** reads the account's ID and one contact.
+
+HubSpot no longer lets accounts create legacy private apps (since
+October 26, 2026); the token of an existing one works too. Backups sends
+either as a bearer token, as HubSpot asks. When the key is rotated in
+HubSpot, save the new one in Backups before the old one expires.
+
+Each run reads the whole account: the IDs of every record (HubSpot's list,
+not its search, which stops at 10,000 results), then the records in
+batches of 100 with every property, then their associations in batches of
+1,000 (HubSpot's limit), and each pair's association types. That is about
+two requests per 100 records, plus the associations. Backups sends at most
+about 9 requests a second, below the smallest limit of a service key (100
+per 10 seconds); when HubSpot answers that there are too many, every
+request waits as HubSpot asks.
+
+The records are written, sorted by ID, into files of at most 5,000 records
+beside the copy (`/data/outline/<source id>/spool`); only files that
+changed go into the snapshot ([below](#how-large-sources-fit)), and the
+run removes the rest when it ends. The data volume needs room for one
+whole export during a run. A file ends after a record whose ID says so
+(its hash), not after a fixed count: a record added or deleted changes
+one file, not every file after it. Any change of a record, also of a
+property HubSpot calculates, changes its file.
+
+When HubSpot refuses an object (a scope is missing), the run's log names
+the scope, the run ends with a warning, and the snapshot keeps that
+object's earlier files. The same holds when an answer is incomplete: a
+batch that leaves out a record without saying it was deleted, or an
+answer with an error other than "not found", keeps the earlier files of
+that object or association pair. When the key may not read a tier of
+sensitive properties, the run ends with a warning naming the scope, and
+the records are saved without those values. A refused token, or
+HubSpot's daily limit, fails the run, which then saves nothing. Not
+backed up: deleted records (in HubSpot's recycle bin), custom objects, the
+history of property values, files and attachments, marketing emails,
+lists and workflows.
+
+**Privacy:** the CRM holds personal data under the GDPR, as Personio does
+([above](#personio)): only admins see the backups, every download is in
+the audit log, and the retention decides how long deleted contacts stay in
+the backups.
+
+## Gmail
+
+For Google Workspace. A service account acts, with domain-wide delegation,
+as each of the listed users (up to 100 per source) with read-only access to
+their mail, through the Gmail API. Each run saves:
+
+| File                          | Content                                                                               |
+| ----------------------------- | ------------------------------------------------------------------------------------- |
+| `<address>/messages/<id>.eml` | Each message as Gmail holds it, with its attachments, and the time Gmail received it  |
+| `<address>/labels.json`       | The user's labels (Inbox, Sent, Starred, their own labels, …), each with its messages |
+
+Spam and trash are left out. A message never changes, so each run downloads
+only the messages that are new since the last snapshot
+([below](#how-large-sources-fit)). A message deleted in Gmail is no longer
+in the next snapshot; earlier snapshots keep it.
+
+1. **Service account:** in the [Google Cloud console](https://console.cloud.google.com),
+   in a project of your organization, enable the Gmail API, create a service
+   account, and create a JSON key for it. The service account of a Google
+   Drive source can be used, with the Gmail API enabled in its project.
+2. **Domain-wide delegation:** in the
+   [Google Admin console](https://admin.google.com) under Security → Access
+   and data control → API controls → Manage domain-wide delegation, add the
+   service account's client ID with the scope
+   `https://www.googleapis.com/auth/gmail.readonly`. A client ID that has
+   the Drive scope already gets both scopes, separated by a comma.
+3. In Backups, add a source of the kind **Gmail**: the users' addresses (one
+   per line) and the JSON key.
+4. **Test** signs in as each user and counts their messages.
+
+A mailbox that cannot be listed (for example of a user who was deleted,
+has no Gmail or is in another domain) is named in the run's log, and the
+run ends with a warning; the snapshot keeps that mailbox as it was. When
+Google refuses the service account for every user (no delegation, a
+missing scope, a deleted key), the run fails and saves nothing. Messages
+that cannot be downloaded are listed in the run's log, and the run ends
+with a warning.
+
+Gmail limits how fast each user's mail can be read
+([quota](https://developers.google.com/workspace/gmail/api/guides/quotas):
+6,000 units a minute per user, 60 per message downloaded). Backups
+downloads the mailboxes of a source at the same time, each at most 90
+messages a minute, about 5,400 an hour: the largest mailbox sets how long a
+first backup takes, about 19 hours for 100,000 messages. That holds while
+the 8 downloads Backups runs at a time keep every mailbox at its pace; with
+many mailboxes or slow answers, those 8 set the time for the whole source
+(at about a second per message, 8 at a time, about 28,800 messages an
+hour). Later runs download only new messages. The worker runs one backup
+at a time, so other sources wait during a long first backup; a run you
+cancel (**Cancel run**) goes on from its last part next time.
+
+**Privacy:** mail is personal data, also of the people who wrote it. Tell
+the users whose mail is backed up, and choose the retention with that in
+mind. Only admins can see or download snapshots, and every download is in
+the audit log.
+
+## Notion
+
+The pages and databases of Notion teamspaces, with the files Notion hosts,
+through an internal integration that may only read content. Notion's API
+has no choice of teamspaces: an integration sees exactly the pages it is
+connected to, with their subpages and databases. To back up a teamspace,
+connect the integration to each of its top-level pages. Each run saves:
+
+| File                                 | Content                                                                                                                                                      |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `index.json`                         | Every page and database: title, parent and address                                                                                                           |
+| `pages/<page id>/page.json`          | The page with every property, and its blocks as Notion's API sends them (each block's own blocks in its `children`)                                          |
+| `pages/<page id>/files/`             | The files Notion hosts: of file, image, video, audio and PDF blocks and callout icons (`<block id>-<name>`), the page's cover and icon, and files properties |
+| `data-sources/<id>/data-source.json` | A database's columns; its rows are pages                                                                                                                     |
+
+1. **The integration:** in Notion, as a workspace owner, under
+   Settings → Connections → Develop or manage integrations, create an
+   internal integration for the workspace. Under Capabilities, tick only
+   **Read content** (no inserting, updating, comments or user information).
+   Copy its secret (`ntn_…`).
+2. **What it sees:** in each teamspace to back up, open each top-level
+   page, then **•••** → **Connections** → the integration. Its subpages and
+   databases follow. A new top-level page needs the same step.
+3. In Backups, add a source of the kind **Notion** with the secret.
+4. **Test** shows the integration's name and whether it sees pages.
+
+Backups speaks Notion's API version `2026-12-01`. Search lists the pages and
+databases the integration sees, but not always all of them: Backups also
+lists the rows of each database and the subpages and databases in each
+page. A page whose edit time is that of the last
+snapshot is not read again, and its files are not downloaded again
+([below](#how-large-sources-fit)); a changed page is read with all its
+blocks. Notion rounds edit times to the minute, so a page edited in the
+last three minutes is read again by the next run. Notion's file addresses
+expire after an hour: each file gets a fresh one when it is downloaded.
+Files that are only linked (external) are not downloaded; `page.json` keeps
+their address. Notion allows about three requests per second: a first
+backup reads every page, about one page per second.
+
+When Notion refuses the secret or its search fails, the run fails and saves
+nothing. A page that cannot be read completely (any of its blocks) is listed
+in the run's log, the run ends with a warning, and the snapshot holds the
+page's earlier version, if there is one; the next run tries again. So does a
+database whose rows cannot all be listed: Notion lists at most 10,000 rows
+of a database, and rows past them that no earlier snapshot holds are
+missing. Search can lag behind: a page of the last snapshot that
+search leaves out is asked for by its ID. Deleted pages, pages in the trash
+and pages no longer shared with the integration leave the next snapshot;
+earlier snapshots keep them.
+
+Not in the backup: comments, page history, and anything the integration is
+not connected to. Blocks Notion's API cannot read show up as `unsupported`.
+Relations, people and mentions, which Notion's answer for a page cuts off
+at 25 per property, are read in full; so are the rollups of a page whose
+relations it cut off. Notion cannot compute the rollups "Show unique
+values", "Count unique values" and "Median" that way: they keep the value
+of Notion's answer for the page, which counts at most 25 related pages. The
+relation itself is saved in full.
+
+Under **Skip files**, a Notion source can leave out uploaded files by type,
+such as videos ([below](#skip-files)). Pages and databases are always
+backed up; `page.json` keeps a skipped file's name. Notion does not say a
+file's size before it is downloaded, so there is no size limit here.
+
+## Skip files
+
+Google Drive, S3 bucket and Notion sources back up every file unless their
+settings skip some, under **Skip files** when adding or editing the source:
+
+- **Skip video files:** MP4, MOV, AVI, MKV, WebM, WMV, MPEG, MTS, MXF and
+  other video formats, by their ending.
+- **Skip these file types:** endings separated by commas, such as
+  `psd, iso, zip`.
+- **Skip these folders** (Google Drive, S3 bucket): one per line, each with
+  everything in it. A name such as `Raw footage` skips every folder with
+  that name, wherever it is. To skip only one of them, add the folder above
+  it: `Marketing/Raw footage`.
+- **Skip files larger than** (Google Drive, S3 bucket): a size in MB or GB.
+  Google Docs, Sheets and Slides have no size before their export and are
+  never skipped by size.
+
+Upper and lower case don't matter. Skipped files are never downloaded and
+are not in new snapshots; the source's page lists the settings, and each
+run's log says how many files it skipped and their size. **Test** counts
+them apart. Earlier snapshots keep the files they hold until the
+retention forgets them, so the space in the bucket frees up only then (and
+not before the bucket's object lock ends, if it has one).
+
+A skipped file is not backed up at all: an `.mp4` may be the only
+recording of an event. Prefer skipping a folder of raw material over a
+file type, and check the run's log after changing the settings.
+
+## How large sources fit
+
+Google Drive, S3 buckets, Personio, GitHub, HubSpot, Gmail and Notion can hold far more than
+Backups' server has room for. Their local copy (`/data/staging/<source id>`) is an
+outline: every file of the last snapshot is there with its size and time,
+but empty (a sparse file that takes no room). Each run:
+
+1. lists the source and compares it with the files of the last snapshot;
+2. downloads only what is new or changed;
+3. saves the snapshot: restic takes every unchanged file from the last
+   snapshot, without reading it, and reads the downloaded ones;
+4. empties the downloaded files again.
+
+So the data volume needs room for one run's downloads, not for the source.
+For GitHub, a file is a repository's bundle: a changed repository is
+downloaded whole.
+When they do not fit in half of the free space (a first backup, for
+example), the run downloads them in parts and saves a snapshot after each
+(tag `partial:<source id>`, not shown as the source's); once the last part
+is saved, the run forgets them. A run that stops in between goes on from
+the last part next time.
+
+restic reports every file it reads. A snapshot becomes the source's only
+after that check. Should restic read a file the copy holds without
+content, the run discards that snapshot and fails, and the next run
+downloads everything again: a snapshot never holds an empty file in place
+of a real one. The same happens when the last snapshot is gone from the
+repository or the target changed.
+
+Downloads are not encrypted on Backups' server while a run saves them; the
+snapshots in the bucket are.
 
 ## From the command line
 
@@ -184,6 +539,8 @@ a `name`, a `schedule` and a `retention`:
   `{"type": "hourly", "every": 6, "minute": 0}` (every 1, 2, 3, 4, 6, 8 or
   12 hours). Server time, `TZ`.
 - `retention`: `{"daily": 14, "weekly": 8, "monthly": 12, "yearly": 0}`.
+  `"last": 5` also keeps the last 5 snapshots, `"hourly": 24` the newest of
+  each of the last 24 hours; both are 0 when left out.
 - `"enabled": false` pauses the source.
 
 A **Meldgrove app**. stdout holds only `BACKUP_URL` and `BACKUP_TOKEN` for
@@ -201,7 +558,8 @@ it into a new file with `umask 077` and `set -C`);
 ```
 
 **Google Drive**: a shared drive (`"scope": {"type": "folders", "folders":
-[{"id": "<folder id>", "label": "Finance"}]}` for folders), and the service
+[{"id": "<folder id>", "label": "Finance"}]}` for folders,
+`"scope": {"type": "all_shared_drives"}` for all shared drives), and the service
 account's JSON key as a string. With `jq`:
 `jq -n --rawfile key service-account.json '{…, secrets: {serviceAccountKey: $key}}'`.
 
@@ -245,9 +603,78 @@ account's JSON key as a string. With `jq`:
     "region": "fsn1",
     "bucket": "acme-library",
     "prefix": "",
-    "accessKeyId": "<access key>"
+    "accessKeyId": "<access key>",
+    "skip": {
+      "videos": true,
+      "fileTypes": ["psd", "iso"],
+      "folders": ["Raw footage", "Marketing/Archive"],
+      "largerThan": 5368709120
+    }
   },
   "secrets": { "secretAccessKey": "<secret key>" }
+}
+```
+
+`skip` ([Skip files](#skip-files)) works the same for Google Drive; each
+field is optional, and `largerThan` is in bytes (5 GB above:
+5 × 1024³). A change with `--id` replaces the settings: a body without
+`skip` skips nothing.
+
+**GitHub** (`organization`: every repository of the organization that is not
+archived; or `repositories`: `owner/name`, at most 200, without
+`organization`):
+
+```json
+{
+  "kind": "github",
+  "name": "Code",
+  "schedule": { "type": "daily", "time": "04:00" },
+  "retention": { "daily": 14, "weekly": 8, "monthly": 12, "yearly": 0 },
+  "config": { "organization": "acme" },
+  "secrets": { "token": "<token>" }
+}
+```
+
+With `"config": { "repositories": ["acme/website", "acme/handbook"] }`
+instead, it backs up these repositories only.
+
+**HubSpot** (no `config`; the service key as `accessToken`):
+
+```json
+{
+  "kind": "hubspot",
+  "name": "CRM",
+  "schedule": { "type": "daily", "time": "00:30" },
+  "retention": { "daily": 14, "weekly": 8, "monthly": 12, "yearly": 0 },
+  "secrets": { "accessToken": "<access token>" }
+}
+```
+
+**Gmail**: the users' addresses, and the service account's JSON key as a
+string (as for Google Drive).
+
+```json
+{
+  "kind": "gmail",
+  "name": "Mail",
+  "schedule": { "type": "daily", "time": "00:30" },
+  "retention": { "daily": 14, "weekly": 8, "monthly": 12, "yearly": 0 },
+  "config": { "users": ["ada@example.org", "grace@example.org"] },
+  "secrets": { "serviceAccountKey": "<the JSON key, as a string>" }
+}
+```
+
+**Notion** (the integration sees what it is connected to; `config` only to
+skip files by type):
+
+```json
+{
+  "kind": "notion",
+  "name": "Notion",
+  "schedule": { "type": "daily", "time": "00:30" },
+  "retention": { "daily": 14, "weekly": 8, "monthly": 12, "yearly": 0 },
+  "config": { "skip": { "videos": true, "fileTypes": ["zip"] } },
+  "secrets": { "token": "<the internal integration's secret>" }
 }
 ```
 

@@ -96,9 +96,11 @@ jobs:
       - run: docker build -t backups:ci .
       - name: The image runs as a non-root user
         run: test "$(docker run --rm --entrypoint id backups:ci -u)" = "1000"
-      - name: The image has restic, rclone and pg_dump 18
+      - name: The image has restic, rclone, git and pg_dump 18
         run: |
-          docker run --rm --entrypoint sh backups:ci -c 'restic version && rclone version && $PG_DUMP_BINARY --version | grep -q " 18\."'
+          docker run --rm --entrypoint sh backups:ci -c 'restic version && rclone version && git --version && $PG_DUMP_BINARY --version | grep -q " 18\."'
+      - name: The image includes the license and third-party notices
+        run: docker run --rm --entrypoint sh backups:ci -c 'test -s LICENSE && test -s THIRD_PARTY_NOTICES'
       - name: The image starts its processes
         run: |
           docker run --rm --entrypoint node backups:ci --import /app/apps/server/dist/instrument.mjs -e "process.exit(0)"

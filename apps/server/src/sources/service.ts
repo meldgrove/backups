@@ -2,6 +2,8 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { AGENT_TOKEN_PREFIX } from "@backups/shared/api/agent";
 import type {
   DriveConfig,
+  GithubConfig,
+  GmailConfig,
   ParsedSourceInput,
   PersonioConfig,
   S3BucketConfig,
@@ -9,6 +11,7 @@ import type {
   SourceKind,
 } from "@backups/shared/api/sources";
 import type { RunStatus } from "@backups/shared/api/runs";
+import { retentionOf } from "@backups/shared/api/schedule";
 import { config } from "../config";
 import type { DbOrTx } from "../db/client";
 import { runs, sources } from "../db/schema";
@@ -17,7 +20,8 @@ import { audit } from "../core/audit";
 import { notFound, validationError } from "../http/errors";
 import type { Actor } from "../auth/principal";
 import { runView } from "../runs/service";
-import { nextRunAfter, sourceStatus } from "./schedule";
+import { nextRunAfter, sourceProblem, sourceStatus } from "./schedule";
+import { skipOf } from "./skip";
 
 export type SourceRow = typeof sources.$inferSelect;
 
@@ -27,6 +31,7 @@ export type ServiceAccountKey = {
   client_email: string;
   client_id: string;
   private_key: string;
+  private_key_id?: string;
   token_uri?: string;
 };
 
@@ -46,6 +51,29 @@ export function parseServiceAccountKey(text: string): ServiceAccountKey | null {
     // Not JSON.
   }
   return null;
+}
+
+/** What a source's view shows of its stored service account key (Google Drive, Gmail). */
+function serviceAccountView(row: SourceRow) {
+  const key = parseServiceAccountKey(decryptOrNull(row.secrets.serviceAccountKey) ?? "");
+  return { serviceAccountEmail: key?.client_email ?? null, serviceAccountClientId: key?.client_id || null };
+}
+
+/** The encrypted service account key of an input: a pasted one, or the stored one. */
+function serviceAccountSecrets(pasted: string | null | undefined, stored: Record<string, string>) {
+  if (pasted) {
+    if (!parseServiceAccountKey(pasted)) {
+      throw validationError({
+        "secrets.serviceAccountKey":
+          "Paste the service account's JSON key (it has type service_account and a private key)",
+      });
+    }
+    return { serviceAccountKey: encryptSecret(pasted.trim()) };
+  }
+  if (!stored.serviceAccountKey) {
+    throw validationError({ "secrets.serviceAccountKey": "Paste the service account's JSON key" });
+  }
+  return { serviceAccountKey: stored.serviceAccountKey };
 }
 
 /** A new agent token: shown once, stored as its SHA-256. */
@@ -93,7 +121,7 @@ export async function sourceViews(db: DbOrTx, rows: SourceRow[], now = new Date(
     db,
     rows.map((row) => row.id),
   );
-  return rows.map((row) => {
+  return rows.map((row): Source => {
     const latest = newest.get(row.id) ?? null;
     const active = latest && ["queued", "running"].includes(latest.status) ? latest : null;
     const base = {
@@ -101,7 +129,7 @@ export async function sourceViews(db: DbOrTx, rows: SourceRow[], now = new Date(
       name: row.name,
       enabled: row.enabled,
       schedule: row.schedule,
-      retention: row.retention,
+      retention: retentionOf(row.retention),
       status: sourceStatus({
         enabled: row.enabled,
         schedule: row.schedule,
@@ -118,15 +146,28 @@ export async function sourceViews(db: DbOrTx, rows: SourceRow[], now = new Date(
       createdAt: row.createdAt.toISOString(),
     };
     if (row.kind === "google_drive") {
-      const key = parseServiceAccountKey(decryptOrNull(row.secrets.serviceAccountKey) ?? "");
       return {
         ...base,
         kind: "google_drive",
-        config: {
-          ...(row.config as DriveConfig),
-          serviceAccountEmail: key?.client_email ?? null,
-          serviceAccountClientId: key?.client_id || null,
-        },
+        config: { ...(row.config as DriveConfig), skip: skipOf(row.config), ...serviceAccountView(row) },
+        agent: null,
+      };
+    }
+    if (row.kind === "gmail") {
+      return {
+        ...base,
+        kind: "gmail",
+        config: { ...(row.config as GmailConfig), ...serviceAccountView(row) },
+        agent: null,
+      };
+    }
+    if (row.kind === "notion") {
+      const token = decryptOrNull(row.secrets.token);
+      const { videos, fileTypes } = skipOf(row.config);
+      return {
+        ...base,
+        kind: "notion",
+        config: { skip: { videos, fileTypes }, tokenHint: token ? secretHint(token) : null },
         agent: null,
       };
     }
@@ -146,8 +187,32 @@ export async function sourceViews(db: DbOrTx, rows: SourceRow[], now = new Date(
         kind: "s3_bucket",
         config: {
           ...(row.config as S3BucketConfig),
+          skip: skipOf(row.config),
           secretAccessKeyHint: secret ? secretHint(secret) : null,
         },
+        agent: null,
+      };
+    }
+    if (row.kind === "github") {
+      const token = decryptOrNull(row.secrets.token);
+      return {
+        ...base,
+        kind: "github",
+        config: {
+          // A source saved before organizations has none.
+          organization: (row.config as Partial<GithubConfig>).organization ?? null,
+          repositories: (row.config as GithubConfig).repositories,
+          tokenHint: token ? secretHint(token) : null,
+        },
+        agent: null,
+      };
+    }
+    if (row.kind === "hubspot") {
+      const token = decryptOrNull(row.secrets.accessToken);
+      return {
+        ...base,
+        kind: "hubspot",
+        config: { accessTokenHint: token ? secretHint(token) : null },
         agent: null,
       };
     }
@@ -169,6 +234,27 @@ export async function sourceViews(db: DbOrTx, rows: SourceRow[], now = new Date(
   });
 }
 
+/** Each source's problem for alerts and the heartbeat (`sourceProblem`), whatever runs now. */
+export async function sourceProblems(db: DbOrTx, rows: SourceRow[], now = new Date()) {
+  const { finished } = await runsBySource(
+    db,
+    rows.map((row) => row.id),
+  );
+  return new Map(
+    rows.map((row) => [
+      row.id,
+      sourceProblem({
+        enabled: row.enabled,
+        schedule: row.schedule,
+        createdAt: row.createdAt,
+        lastSuccessAt: row.lastSuccessAt,
+        lastFinished: finished.get(row.id) ?? null,
+        now,
+      }),
+    ]),
+  );
+}
+
 export async function listSourceRows(db: DbOrTx) {
   return db.select().from(sources).orderBy(sources.name);
 }
@@ -185,21 +271,14 @@ export async function sourceView(db: DbOrTx, id: string): Promise<Source> {
 
 /** The encrypted secrets of an input, merged into the stored ones; checks what each kind needs. */
 function secretsOf(input: ParsedSourceInput, stored: Record<string, string>): Record<string, string> {
-  if (input.kind === "google_drive") {
-    const pasted = input.secrets.serviceAccountKey;
-    if (pasted) {
-      if (!parseServiceAccountKey(pasted)) {
-        throw validationError({
-          "secrets.serviceAccountKey":
-            "Paste the service account's JSON key (it has type service_account and a private key)",
-        });
-      }
-      return { serviceAccountKey: encryptSecret(pasted.trim()) };
-    }
-    if (!stored.serviceAccountKey) {
-      throw validationError({ "secrets.serviceAccountKey": "Paste the service account's JSON key" });
-    }
-    return { serviceAccountKey: stored.serviceAccountKey };
+  if (input.kind === "google_drive" || input.kind === "gmail") {
+    return serviceAccountSecrets(input.secrets.serviceAccountKey, stored);
+  }
+  if (input.kind === "notion") {
+    const token = input.secrets.token;
+    if (token) return { token: encryptSecret(token.trim()) };
+    if (!stored.token) throw validationError({ "secrets.token": "Enter the integration's secret" });
+    return { token: stored.token };
   }
   if (input.kind === "personio") {
     const secret = input.secrets.clientSecret;
@@ -215,15 +294,37 @@ function secretsOf(input: ParsedSourceInput, stored: Record<string, string>): Re
     }
     return { secretAccessKey: stored.secretAccessKey };
   }
+  if (input.kind === "github") {
+    const token = input.secrets.token?.trim();
+    if (token) {
+      // It goes into an HTTP header: printable characters only.
+      if (!/^[\x21-\x7e]+$/.test(token)) {
+        throw validationError({ "secrets.token": "Paste the token as GitHub shows it" });
+      }
+      return { token: encryptSecret(token) };
+    }
+    if (!stored.token) throw validationError({ "secrets.token": "Enter the token" });
+    return { token: stored.token };
+  }
+  if (input.kind === "hubspot") {
+    const token = input.secrets.accessToken;
+    if (token) return { accessToken: encryptSecret(token.trim()) };
+    if (!stored.accessToken) throw validationError({ "secrets.accessToken": "Enter the access token" });
+    return { accessToken: stored.accessToken };
+  }
   return {};
 }
 
 function configOf(input: ParsedSourceInput): Record<string, unknown> {
-  if (input.kind === "google_drive") return input.config;
+  if (input.kind === "google_drive" || input.kind === "gmail") return input.config;
   if (input.kind === "personio")
     return { ...input.config, baseUrl: input.config.baseUrl.replace(/\/+$/, "") };
   if (input.kind === "s3_bucket")
     return { ...input.config, endpoint: input.config.endpoint.replace(/\/+$/, "") };
+  if (input.kind === "github") {
+    return { organization: input.config.organization, repositories: input.config.repositories };
+  }
+  if (input.kind === "notion") return { skip: input.config.skip };
   return {};
 }
 

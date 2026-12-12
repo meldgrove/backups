@@ -28,7 +28,7 @@ Settings:
                                                    sources without --id: add a source
   cli settings remove sources --id <id> [--snapshots keep|forget]
   cli settings test <name> [--id <id>]             what the page's test button does
-  cli settings test notifications --email|--heartbeat
+  cli settings test notifications --email|--slack|--heartbeat
 
 Staff sign-in:
   cli staff status                                 app user IDs and link state

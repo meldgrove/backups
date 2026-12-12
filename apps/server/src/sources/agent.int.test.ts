@@ -6,7 +6,15 @@ import { getDb } from "../db/client";
 import { runs, sources } from "../db/schema";
 import { resetConfigForTests } from "../config";
 import { createUser, eventually, request, resetDatabase, setUpTarget } from "../test/helpers";
-import { openUploadCount } from "./agent";
+import { createRun } from "../runs/service";
+import { getSourceRow } from "./service";
+import {
+  abortAllUploads,
+  failJob,
+  failOrphanedUploads,
+  openUploadCount,
+  resetStoppingForTests,
+} from "./agent";
 
 vi.mock("../auth/resolve", () => import("../test/resolve-mock"));
 
@@ -70,6 +78,28 @@ describe("the agent protocol, with restic and S3", () => {
     expect((await request("POST", "/api/agent/v1/poll", { body: report })).status).toBe(401);
     const wrong = `mgb_${"A".repeat(43)}`;
     expect((await request("POST", "/api/agent/v1/poll", { token: wrong, body: report })).status).toBe(401);
+  });
+
+  it("accepts an existing legacy token only by its full hash and still issues the current format", async () => {
+    const source = await appSource((await createUser()).id);
+    expect(source.token).toMatch(/^mgb_[A-Za-z0-9_-]{43}$/);
+    const legacy = source.token.replace(/^mgb_/, "bkp_");
+    const pollWith = async (token: string) =>
+      (await request("POST", "/api/agent/v1/poll", { token, body: report })).status;
+    const store = async (token: string) =>
+      getDb()
+        .update(sources)
+        .set({ agentTokenHash: sha(Buffer.from(token)) })
+        .where(eq(sources.id, source.id));
+
+    expect(await pollWith(legacy)).toBe(401);
+    await store(legacy);
+    expect(await pollWith(legacy)).toBe(200);
+    expect(await pollWith(source.token)).toBe(401);
+    for (const invalid of [legacy.slice(0, -1), legacy + "x", legacy.replace("bkp_", "bad_")]) {
+      await store(invalid);
+      expect(await pollWith(invalid)).toBe(401);
+    }
   });
 
   it("hands out a job, stores the stream as a snapshot, and serves it back", async () => {
@@ -241,5 +271,225 @@ describe("the agent protocol, with restic and S3", () => {
     expect(refused.status).toBe(410);
     const [cancelled] = await getDb().select().from(runs).where(eq(runs.id, job.id));
     expect(cancelled!.status).toBe("cancelled");
+  });
+
+  describe("a restart during an upload", () => {
+    async function scheduledJob(adminId: string) {
+      await setUpTarget({ id: adminId, email: "ada@example.org" });
+      const source = await appSource(adminId);
+      const run = await createRun(getDb(), { kind: "backup", sourceId: source.id, trigger: "schedule" });
+      const job = (await request("POST", "/api/agent/v1/poll", { token: source.token, body: report })).body
+        .job;
+      expect(job.id).toBe(run.id);
+      return { source, jobId: run.id as string };
+    }
+    const runOf = async (id: string) => (await getDb().select().from(runs).where(eq(runs.id, id)))[0]!;
+
+    it("queues a scheduled backup again when the web process stops, and the agent sends it again", async () => {
+      const admin = await createUser();
+      const { source, jobId } = await scheduledJob(admin.id);
+      await upload(source.token, jobId, stream(PART));
+
+      // A deploy stops the web process: the upload ends, the backup waits for the next process.
+      await abortAllUploads();
+      expect(openUploadCount()).toBe(0);
+      const requeued = await runOf(jobId);
+      expect(requeued).toMatchObject({ status: "queued", trigger: "schedule", upload: null, error: null });
+      expect(requeued.log.join("\n")).toMatch(/The web process stopped during the upload; queued again/);
+      const chunk = stream(10);
+      const late = await request("PUT", `/api/agent/v1/jobs/${jobId}/parts/1`, {
+        token: source.token,
+        raw: chunk,
+        headers: { "x-part-sha256": sha(chunk) },
+      });
+      expect(late.status).toBe(410);
+      resetStoppingForTests();
+
+      // The agent asks again and sends the whole stream once more.
+      const again = (await request("POST", "/api/agent/v1/poll", { token: source.token, body: report })).body;
+      expect(again.job).toEqual({ id: jobId, partBytes: PART });
+      const data = stream(PART + 10);
+      const parts = await upload(source.token, jobId, data);
+      const complete = await request("POST", `/api/agent/v1/jobs/${jobId}/complete`, {
+        token: source.token,
+        body: { parts, bytes: data.length, sha256: sha(data), warnings: [] },
+      });
+      expect(complete.status).toBe(202);
+      const done = await eventually(async () => {
+        const run = await runOf(jobId);
+        return run.status === "running" ? undefined : run;
+      }, 60_000);
+      expect(done).toMatchObject({ status: "succeeded", trigger: "schedule" });
+      const list = await request("GET", `/api/v1/sources/${source.id}/snapshots`, { userId: admin.id });
+      expect(list.body.items).toHaveLength(1);
+    });
+
+    it("queues every backup again each time the web process stops, a manual one too", async () => {
+      const admin = await createUser();
+      const { source, jobId } = await scheduledJob(admin.id);
+      // Two deploys during the same backup.
+      await abortAllUploads();
+      resetStoppingForTests();
+      expect(await runOf(jobId)).toMatchObject({ status: "queued", trigger: "schedule" });
+      const again = (await request("POST", "/api/agent/v1/poll", { token: source.token, body: report })).body;
+      expect(again.job.id).toBe(jobId);
+      await abortAllUploads();
+      resetStoppingForTests();
+      const twice = await runOf(jobId);
+      expect(twice).toMatchObject({ status: "queued", trigger: "schedule", error: null });
+      expect(twice.log.filter((line) => line.endsWith("during the upload; queued again"))).toHaveLength(2);
+      const cancel = await request("POST", `/api/v1/runs/${jobId}/cancel`, { userId: admin.id, body: {} });
+      expect(cancel.status).toBeLessThan(300);
+      expect(await runOf(jobId)).toMatchObject({ status: "cancelled" });
+
+      // An admin's "Back up now" goes back into the queue as well, still manual.
+      const manual = await request("POST", `/api/v1/sources/${source.id}/run`, {
+        userId: admin.id,
+        body: {},
+      });
+      const picked = (await request("POST", "/api/agent/v1/poll", { token: source.token, body: report }))
+        .body;
+      expect(picked.job.id).toBe(manual.body.id);
+      await abortAllUploads();
+      resetStoppingForTests();
+      expect(await runOf(manual.body.id)).toMatchObject({ status: "queued", trigger: "manual", error: null });
+    });
+
+    it("queues a backup again only once after the agent restarted, and a manual backup never", async () => {
+      const admin = await createUser();
+      const { source, jobId } = await scheduledJob(admin.id);
+      // The agent restarted during the upload (it asks again with the upload open), twice: the
+      // backup may be what ends the agent (out of memory), so the second time ends it.
+      const retry = (await request("POST", "/api/agent/v1/poll", { token: source.token, body: report })).body;
+      expect(retry.job.id).toBe(jobId);
+      expect(await runOf(jobId)).toMatchObject({ status: "running", trigger: "retry" });
+      const restarted = await request("POST", "/api/agent/v1/poll", { token: source.token, body: report });
+      expect(restarted.body.job).toBeNull();
+      expect(await runOf(jobId)).toMatchObject({
+        status: "failed",
+        error: "The agent restarted during the upload",
+      });
+
+      const manual = await request("POST", `/api/v1/sources/${source.id}/run`, {
+        userId: admin.id,
+        body: {},
+      });
+      await request("POST", "/api/agent/v1/poll", { token: source.token, body: report });
+      const again = await request("POST", "/api/agent/v1/poll", { token: source.token, body: report });
+      expect(again.body.job).toBeNull();
+      expect(await runOf(manual.body.id)).toMatchObject({
+        status: "failed",
+        trigger: "manual",
+        error: "The agent restarted during the upload",
+      });
+    });
+
+    it("queues a scheduled backup again when the agent restarted, and hands it out at once", async () => {
+      const admin = await createUser();
+      const { source, jobId } = await scheduledJob(admin.id);
+      await upload(source.token, jobId, stream(PART));
+      // The agent restarted and asks for work while its upload is still open.
+      const poll = await request("POST", "/api/agent/v1/poll", { token: source.token, body: report });
+      expect(poll.body.job).toEqual({ id: jobId, partBytes: PART });
+      const run = await runOf(jobId);
+      expect(run).toMatchObject({ status: "running", trigger: "retry" });
+      expect(run.log.join("\n")).toMatch(/The agent restarted during the upload; queued again/);
+      await abortAllUploads();
+      resetStoppingForTests();
+    });
+
+    it("lets no late request of the first attempt end the retry", async () => {
+      const admin = await createUser();
+      const { source, jobId } = await scheduledJob(admin.id);
+      // A `/fail` of the first attempt arrives, then waits (its client gave up after a minute)...
+      const arrived = Date.now();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      // ...while the agent asks again and gets the same run as a retry.
+      const poll = await request("POST", "/api/agent/v1/poll", { token: source.token, body: report });
+      expect(poll.body.job).toEqual({ id: jobId, partBytes: PART });
+      await failJob(getDb(), await getSourceRow(getDb(), source.id), jobId, "pg_dump failed", arrived);
+      expect(await runOf(jobId)).toMatchObject({ status: "running", trigger: "retry" });
+      const data = stream(PART + 10);
+      const parts = await upload(source.token, jobId, data);
+      const complete = await request("POST", `/api/agent/v1/jobs/${jobId}/complete`, {
+        token: source.token,
+        body: { parts, bytes: data.length, sha256: sha(data), warnings: [] },
+      });
+      expect(complete.status).toBe(202);
+      const done = await eventually(async () => {
+        const run = await runOf(jobId);
+        return run.status === "running" ? undefined : run;
+      }, 60_000);
+      expect(done).toMatchObject({ status: "succeeded", trigger: "retry" });
+    });
+
+    it("lets no late /fail end a retry that is still starting up", async () => {
+      const admin = await createUser();
+      await setUpTarget({ id: admin.id, email: "ada@example.org" });
+      const source = await appSource(admin.id);
+      const run = await createRun(getDb(), { kind: "backup", sourceId: source.id, trigger: "schedule" });
+      const row = await getSourceRow(getDb(), source.id);
+      const arrived = Date.now() - 60_000;
+      // Claimed again (running) after the request arrived, its upload not open yet.
+      await getDb()
+        .update(runs)
+        .set({ status: "running", trigger: "retry", startedAt: new Date() })
+        .where(eq(runs.id, run.id));
+      await failJob(getDb(), row, run.id, "pg_dump failed", arrived);
+      expect(await runOf(run.id)).toMatchObject({ status: "running" });
+      // A /fail of this attempt still ends it.
+      await failJob(getDb(), row, run.id, "pg_dump failed", Date.now());
+      expect(await runOf(run.id)).toMatchObject({
+        status: "failed",
+        error: "The agent reported: pg_dump failed",
+      });
+    });
+
+    it("queues a backup again each time the agent was stopped (an update of the agent)", async () => {
+      const admin = await createUser();
+      const { source, jobId } = await scheduledJob(admin.id);
+      await upload(source.token, jobId, stream(PART));
+      for (const update of [1, 2]) {
+        const fail = await request("POST", `/api/agent/v1/jobs/${jobId}/fail`, {
+          token: source.token,
+          body: { message: "The agent was stopped" },
+        });
+        expect(fail.status).toBe(204);
+        expect(openUploadCount()).toBe(0);
+        const run = await runOf(jobId);
+        expect(run).toMatchObject({ status: "queued", trigger: "schedule", error: null });
+        const requeued = run.log.filter((line) =>
+          line.endsWith("The agent stopped during the upload; queued again"),
+        );
+        expect(requeued).toHaveLength(update);
+        const poll = await request("POST", "/api/agent/v1/poll", { token: source.token, body: report });
+        expect(poll.body.job.id).toBe(jobId);
+      }
+      await abortAllUploads();
+      resetStoppingForTests();
+    });
+
+    it("queues a scheduled backup again that a crashed web process left running", async () => {
+      const admin = await createUser();
+      await setUpTarget(admin);
+      const source = await appSource(admin.id);
+      const [orphan] = await getDb()
+        .insert(runs)
+        .values({
+          kind: "backup",
+          sourceId: source.id,
+          trigger: "schedule",
+          status: "running",
+          startedAt: new Date(),
+          upload: { parts: 3, bytes: 3 * PART, lastActivityAt: new Date().toISOString() },
+        })
+        .returning();
+      await failOrphanedUploads(getDb());
+      expect(await runOf(orphan!.id)).toMatchObject({ status: "queued", trigger: "retry", upload: null });
+      const poll = await request("POST", "/api/agent/v1/poll", { token: source.token, body: report });
+      expect(poll.body.job.id).toBe(orphan!.id);
+      await abortAllUploads();
+      resetStoppingForTests();
+    });
   });
 });

@@ -48,9 +48,20 @@ function row(source: Source): SettingRow {
   } else if (source.kind === "google_drive") {
     hints.push(`as ${source.config.subject}`);
     if (source.config.serviceAccountEmail) hints.push(`service account ${source.config.serviceAccountEmail}`);
+  } else if (source.kind === "gmail") {
+    hints.push(source.config.users.length === 1 ? "1 mailbox" : `${source.config.users.length} mailboxes`);
+    if (source.config.serviceAccountEmail) hints.push(`service account ${source.config.serviceAccountEmail}`);
+  } else if (source.kind === "notion") {
+    if (source.config.tokenHint) hints.push(`secret ${source.config.tokenHint}`);
   } else if (source.kind === "personio") {
     hints.push(`client ${source.config.clientId}`);
     if (source.config.clientSecretHint) hints.push(`secret ${source.config.clientSecretHint}`);
+  } else if (source.kind === "github") {
+    const count = source.config.repositories.length;
+    hints.push(`${count} ${count === 1 ? "repository" : "repositories"}`);
+    if (source.config.tokenHint) hints.push(`token ${source.config.tokenHint}`);
+  } else if (source.kind === "hubspot") {
+    if (source.config.accessTokenHint) hints.push(`token ${source.config.accessTokenHint}`);
   } else {
     const { endpoint, bucket, prefix } = source.config;
     hints.push(
