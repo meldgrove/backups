@@ -13,6 +13,7 @@ export const messages = defineMessages({
     maintenance: "Upkeep",
     schedule: "Scheduled",
     manual: "Manual",
+    retry: "Scheduled, again after a restart",
     colStatus: "Status",
     colWhat: "What",
     colTrigger: "Trigger",

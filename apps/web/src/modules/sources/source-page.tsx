@@ -20,7 +20,7 @@ import { RadioGroup, RadioGroupItem } from "@meldgrove/ui/radio-group";
 import { Spinner } from "@meldgrove/ui/spinner";
 import { ErrorState, LoadingState } from "@meldgrove/ui/states";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@meldgrove/ui/table";
-import { SOURCE_KIND_LABELS, type Source, type SourceTest } from "@backups/shared/api/sources";
+import { SOURCE_KIND_LABELS, type Skip, type Source, type SourceTest } from "@backups/shared/api/sources";
 import { Detail, Details } from "@/components/detail";
 import { Page, PageHeader } from "@meldgrove/ui/page";
 import { SourceStatusBadge } from "@/components/status";
@@ -42,7 +42,7 @@ import {
 } from "./api";
 import { sourceToInput } from "./form";
 import { messages } from "./messages";
-import { AgentTokenDialog, BackUpNowButton, envLines, useRetentionList, useScheduleText } from "./parts";
+import { AgentTokenDialog, BackUpNowButton, envLines, useRetentionText, useScheduleText } from "./parts";
 
 function TestResult({ result, onDismiss }: { result: SourceTest; onDismiss: () => void }) {
   const t = useT(messages);
@@ -51,6 +51,9 @@ function TestResult({ result, onDismiss }: { result: SourceTest; onDismiss: () =
     result.items !== null ? `${t("testItems")}: ${format.number(result.items)}` : null,
     result.bytes !== null ? `${t("testSize")}: ${format.bytes(result.bytes)}` : null,
     result.freeBytes !== null ? `${t("testFree")}: ${format.bytes(result.freeBytes)}` : null,
+    result.skipped
+      ? `${t("testSkipped")}: ${t("filesCount", { count: result.skipped.items })}, ${format.bytes(result.skipped.bytes)}`
+      : null,
   ].filter((fact): fact is string => fact !== null);
   return (
     <Alert variant={result.ok ? "default" : "destructive"} role="status">
@@ -152,12 +155,41 @@ function DeleteDialog(props: { source: Source; open: boolean; onOpenChange: (ope
   );
 }
 
+/** What a source's settings skip, one line each. */
+function SkipDetail({ skip }: { skip: Partial<Skip> }) {
+  const t = useT(messages);
+  const format = useFormatter();
+  const lines = [
+    skip.videos ? t("skipsVideos") : null,
+    skip.fileTypes?.length ? t("skipsFileTypes", { types: skip.fileTypes.join(", ") }) : null,
+    skip.folders?.length ? t("skipsFolders", { folders: skip.folders.join(", ") }) : null,
+    skip.largerThan != null ? t("skipsLargerThan", { size: format.bytes(skip.largerThan) }) : null,
+  ].filter((line): line is string => line !== null);
+  return (
+    <Detail label={t("skips")}>
+      {lines.length ? (
+        <ul className="grid gap-0.5">
+          {lines.map((line) => (
+            <li key={line} className="break-words">
+              {line}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <span className="text-muted-foreground">{t("skipsNothing")}</span>
+      )}
+    </Detail>
+  );
+}
+
+/** Repositories the overview names; the edit page has all of them. */
+const SHOWN_REPOSITORIES = 10;
+
 function OverviewCard({ source }: { source: Source }) {
   const t = useT(messages);
   const format = useFormatter();
   const scheduleText = useScheduleText();
-  const retentionList = useRetentionList();
-  const kept = retentionList(source.retention);
+  const retentionText = useRetentionText();
   return (
     <Card>
       <CardHeader>
@@ -171,9 +203,7 @@ function OverviewCard({ source }: { source: Source }) {
             {scheduleText(source.schedule)}
             {source.enabled ? null : <span className="text-muted-foreground"> · {t("pausedToast")}</span>}
           </Detail>
-          <Detail label={t("retention")}>
-            {kept ? t("retentionSummary", { list: kept }) : t("retentionNone")}
-          </Detail>
+          <Detail label={t("retention")}>{retentionText(source.retention)}</Detail>
           <Detail label={t("nextRun")}>
             <When value={source.enabled ? source.nextRunAt : null} empty={t("notScheduled")} />
           </Detail>
@@ -193,6 +223,31 @@ function OverviewCard({ source }: { source: Source }) {
                 <code className="font-mono text-xs break-all">{source.config.endpoint}</code>
               </Detail>
             </>
+          ) : null}
+          {source.kind === "github" && source.config.organization !== null ? (
+            <Detail label={t("repositories")}>
+              {t("repositoriesOfOrganization", { organization: source.config.organization })}
+            </Detail>
+          ) : source.kind === "github" ? (
+            <Detail label={t("repositories")}>
+              <ul className="grid gap-0.5">
+                {source.config.repositories.slice(0, SHOWN_REPOSITORIES).map((repository) => (
+                  <li key={repository}>
+                    <code className="font-mono text-xs break-all">{repository}</code>
+                  </li>
+                ))}
+                {source.config.repositories.length > SHOWN_REPOSITORIES ? (
+                  <li className="text-muted-foreground">
+                    {t("moreRepositories", {
+                      count: source.config.repositories.length - SHOWN_REPOSITORIES,
+                    })}
+                  </li>
+                ) : null}
+              </ul>
+            </Detail>
+          ) : null}
+          {source.kind === "google_drive" || source.kind === "s3_bucket" || source.kind === "notion" ? (
+            <SkipDetail skip={source.config.skip} />
           ) : null}
           <Detail label={t("lastSnapshot")}>
             {source.lastSnapshot ? (

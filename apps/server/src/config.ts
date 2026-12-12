@@ -62,13 +62,15 @@ const schema = z
     WEB_DIST_DIR: optional(z.string()),
     MIGRATIONS_DIR: optional(z.string()),
     /**
-     * Local data: the copies of Google Drive and Personio between runs
-     * (`staging/`) and restic's cache (`cache/`). Keep it on a volume.
+     * Local data: the outlines of Google Drive, S3 buckets, Personio, GitHub, Gmail, Notion and HubSpot
+     * (`staging/`, with their manifests in `outline/`), the downloads of a run,
+     * and restic's cache (`cache/`). Keep it on a volume.
      */
     DATA_DIR: withDefault(z.string(), ".data"),
-    /** The restic and rclone programs (the image has both on the PATH). */
+    /** The restic, rclone and git programs (the image has them on the PATH). */
     RESTIC_BINARY: withDefault(z.string(), "restic"),
     RCLONE_BINARY: withDefault(z.string(), "rclone"),
+    GIT_BINARY: withDefault(z.string(), "git"),
     /** pg_dump for this app's own database (the image has version 18). */
     PG_DUMP_BINARY: withDefault(z.string(), "pg_dump"),
     /** Size of the parts in which agents send their stream, in MiB. Proxies must accept bodies this large. */
@@ -89,6 +91,11 @@ const schema = z
     ADMIN_GROUPS: withDefault(z.string(), ""),
     /** Sessions end this many hours after sign-in; using the app does not extend them. */
     SESSION_HOURS: withDefault(z.coerce.number().int().min(1).max(720), 12),
+    /**
+     * The bot token of a Slack app with the scope chat:write: alerts go to
+     * the Slack ID that admins save on the Notifications page. Off when unset.
+     */
+    SLACK_BOT_TOKEN: optional(z.string()),
     /** Days the audit log keeps entries; the worker deletes older ones. 0 keeps them all. */
     AUDIT_LOG_DAYS: withDefault(z.coerce.number().int().min(0).max(36_500), 730),
     /** Days the run history keeps finished runs; 0 keeps them all. */

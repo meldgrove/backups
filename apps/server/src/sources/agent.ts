@@ -1,6 +1,11 @@
 import { createHash, type Hash } from "node:crypto";
-import { and, asc, eq, inArray, sql } from "drizzle-orm";
-import type { AgentComplete, AgentPoll, AgentPollAnswer } from "@backups/shared/api/agent";
+import { and, asc, eq, inArray, lte, sql } from "drizzle-orm";
+import {
+  AGENT_STOPPED_MESSAGE,
+  type AgentComplete,
+  type AgentPoll,
+  type AgentPollAnswer,
+} from "@backups/shared/api/agent";
 import { config } from "../config";
 import { getDb, type Db } from "../db/client";
 import { runs, sources } from "../db/schema";
@@ -8,20 +13,32 @@ import { logger } from "../logger";
 import { AppError } from "../http/errors";
 import { sourceTag, startStreamBackup, type StreamBackup } from "../restic/restic";
 import { openRepository } from "../target/target";
-import { anyRunning, appendLog, finishRun, isCancelRequested, lockClaims } from "../runs/service";
+import {
+  anyRunning,
+  appendLog,
+  endInterruptedRuns,
+  finishRun,
+  isCancelRequested,
+  lockClaims,
+  type Interruption,
+} from "../runs/service";
 import type { SourceRow } from "./service";
 
 /*
- * The server side of the backup-agent protocol (meldgrove/backup-agent,
+ * The server side of the backup-agent protocol (meldgrove/backup-agent README,
  * "Protocol"). The web process keeps one upload session per running app
  * backup: a restic process that reads the agent's stream from its input.
  * Parts arrive in order; restic's input closes only after `complete`
  * matched the totals, so an interrupted stream never becomes a snapshot.
- * Run a single web process: sessions live in its memory.
+ * Run a single web process: sessions live in its memory. A restart of the
+ * web process or of the agent ends the upload; the backup is then queued
+ * again (endInterruptedRuns), and the agent picks it up at its next poll.
  */
 
 /** No part or progress report for this long after pickup or the last part ends the upload. */
 const INACTIVITY_MS = 60 * 60_000;
+/** When the web process stops, uploads that completed get this long to save their snapshot. */
+const SAVE_GRACE_MS = 20_000;
 
 /** The file name of the stream in every snapshot of an app source. */
 export const STREAM_FILENAME = "backup.tar";
@@ -40,9 +57,21 @@ type Session = {
   finishing: boolean;
   /** Parts are handled one after another, also when a retry arrives while the first try is written. */
   queue: Promise<unknown>;
+  /** After `complete`: restic writes the snapshot; settles when the run has ended. */
+  saving: Promise<void> | null;
+  /** A restart ended the upload (interruptSession), which also ends its run or queues it again. */
+  interrupted: boolean;
+  /**
+   * When this attempt was claimed (`Date.now()`, as the run's `startedAt`). A retry keeps the
+   * run's ID, so a request that arrived before it (a late `/fail` or part of the earlier
+   * attempt) must not touch it.
+   */
+  startedAt: number;
 };
 
 const sessions = new Map<string, Session>();
+/** The web process stops: no new uploads start. */
+let stopping = false;
 /** Totals of uploads that completed lately, so that a repeated `complete` (lost answer) gets 202 again. */
 const completed = new Map<string, { sourceId: string; sha256: string }>();
 
@@ -57,13 +86,32 @@ function endSession(session: Session) {
   sessions.delete(session.runId);
 }
 
-/** Stops an upload and ends its run (failed or cancelled) with `message`. */
-async function abortSession(session: Session, status: "failed" | "cancelled", message: string) {
+/** Stops an upload's restic process before the end of its input: no snapshot. */
+async function stopSession(session: Session) {
   endSession(session);
   session.backup.abort();
   await session.backup.ended.catch(() => undefined);
+}
+
+/** Stops an upload and ends its run (failed or cancelled) with `message`. */
+async function abortSession(session: Session, status: "failed" | "cancelled", message: string) {
+  // A restart interrupted it (interruptSession ends the run and may queue it again): a part
+  // whose write the stop cut short must not fail the run.
+  if (session.interrupted) return;
+  await stopSession(session);
   await finishRun(getDb(), session.runId, { status, error: message });
   logger.info({ runId: session.runId, sourceId: session.sourceId, status }, "agent upload ended");
+}
+
+/** Stops an upload that a restart interrupted; its run is queued again as `interruption` says. */
+async function interruptSession(session: Session, message: string, interruption: Interruption) {
+  session.interrupted = true;
+  await stopSession(session);
+  const requeued = await endInterruptedRuns(getDb(), eq(runs.id, session.runId), message, interruption);
+  logger.info(
+    { runId: session.runId, sourceId: session.sourceId, code: requeued.length > 0 ? "requeued" : "ended" },
+    "agent upload interrupted",
+  );
 }
 
 function armTimer(session: Session) {
@@ -98,15 +146,18 @@ async function claimJob(db: Db, sourceId: string) {
       .limit(1)
       .for("update", { skipLocked: true });
     if (!run) return null;
+    // This process's clock, as the requests' arrival times: a late request of an earlier
+    // attempt is told apart by it (failJob), also before the session exists.
+    const startedAt = new Date();
     await tx
       .update(runs)
       .set({
         status: "running",
-        startedAt: sql`now()`,
+        startedAt,
         upload: { parts: 0, bytes: 0, lastActivityAt: new Date().toISOString() },
       })
       .where(eq(runs.id, run.id));
-    return run.id;
+    return { runId: run.id, startedAt: startedAt.getTime() };
   });
 }
 
@@ -131,16 +182,19 @@ export async function poll(db: Db, source: SourceRow, report: AgentPoll): Promis
     pollSeconds: config().AGENT_POLL_SECONDS,
     job: null,
   };
-  // `backup-agent check` asks without taking a job.
-  if (report.check) return answer;
-  // An agent polls only when it is idle: an open upload of its source was abandoned (the agent restarted).
-  for (const session of sessions.values()) {
+  // `backup-agent check` asks without taking a job; a stopping web process starts none.
+  if (report.check || stopping) return answer;
+  // An agent polls only when it is idle: an open upload of its source was abandoned (the
+  // agent restarted without reporting a stop, as after a crash). A scheduled backup is queued
+  // again, once, and this poll hands it out.
+  for (const session of [...sessions.values()]) {
     if (session.sourceId === source.id && !session.finishing) {
-      await abortSession(session, "failed", "The agent restarted during the upload");
+      await interruptSession(session, "The agent restarted during the upload", "lost");
     }
   }
-  const runId = await claimJob(db, source.id);
-  if (!runId) return answer;
+  const claimed = await claimJob(db, source.id);
+  if (!claimed) return answer;
+  const { runId } = claimed;
   try {
     const repository = await openRepository(db);
     const backup = await startStreamBackup(repository, {
@@ -159,6 +213,9 @@ export async function poll(db: Db, source: SourceRow, report: AgentPoll): Promis
       timer: setTimeout(() => undefined, 0),
       finishing: false,
       queue: Promise.resolve(),
+      saving: null,
+      interrupted: false,
+      startedAt: claimed.startedAt,
     };
     sessions.set(runId, session);
     armTimer(session);
@@ -173,9 +230,12 @@ export async function poll(db: Db, source: SourceRow, report: AgentPoll): Promis
   }
 }
 
-function sessionOf(runId: string, source: SourceRow): Session {
+/** The open upload of `runId`; `receivedAt`: when the request arrived (`Date.now()`). */
+function sessionOf(runId: string, source: SourceRow, receivedAt: number): Session {
   const session = sessions.get(runId);
   if (!session || session.sourceId !== source.id || session.finishing) throw jobEnded();
+  // The request belongs to an earlier attempt of this run (it arrived before this one started).
+  if (receivedAt < session.startedAt) throw jobEnded();
   return session;
 }
 
@@ -187,8 +247,9 @@ export async function receivePart(
   part: number,
   sha256: string | undefined,
   body: Buffer,
+  receivedAt: number,
 ): Promise<void> {
-  const session = sessionOf(runId, source);
+  const session = sessionOf(runId, source, receivedAt);
   const digest = createHash("sha256").update(body).digest("hex");
   if (!sha256 || sha256.toLowerCase() !== digest) {
     throw new AppError(422, "checksum_mismatch", "The part arrived damaged; send it again");
@@ -227,10 +288,16 @@ async function storePart(db: Db, session: Session, part: number, digest: string,
 }
 
 /** `POST /jobs/:id/complete`: answers at once; restic finishes the snapshot in the background. */
-export async function completeJob(db: Db, source: SourceRow, runId: string, totals: AgentComplete) {
+export async function completeJob(
+  db: Db,
+  source: SourceRow,
+  runId: string,
+  totals: AgentComplete,
+  receivedAt: number,
+) {
   const done = completed.get(runId);
   if (done && done.sourceId === source.id && done.sha256 === totals.sha256) return;
-  const session = sessionOf(runId, source);
+  const session = sessionOf(runId, source, receivedAt);
   await session.queue;
   if (!sessions.has(runId) || session.finishing) throw jobEnded();
   const digest = session.total.copy().digest("hex");
@@ -242,7 +309,7 @@ export async function completeJob(db: Db, source: SourceRow, runId: string, tota
   clearTimeout(session.timer);
   completed.set(runId, { sourceId: source.id, sha256: digest });
   setTimeout(() => completed.delete(runId), 30 * 60_000).unref();
-  void (async () => {
+  session.saving = (async () => {
     try {
       const result = await session.backup.finish();
       const warnings = [
@@ -262,6 +329,8 @@ export async function completeJob(db: Db, source: SourceRow, runId: string, tota
       );
       logger.info({ runId, sourceId: source.id }, "agent upload saved");
     } catch (error) {
+      // The web process stopped while restic saved: interruptSession ends the run.
+      if (session.interrupted) return;
       logger.warn({ err: error, runId }, "agent upload could not be saved");
       await finishRun(db, runId, {
         status: "failed",
@@ -270,12 +339,12 @@ export async function completeJob(db: Db, source: SourceRow, runId: string, tota
     } finally {
       endSession(session);
     }
-  })();
+  })().catch((error: unknown) => logger.error({ err: error, runId }, "could not end an agent upload"));
 }
 
 /** `POST /jobs/:id/progress`: the agent works on its stream (pg_dump) before the first part. */
-export async function recordJobProgress(db: Db, source: SourceRow, runId: string) {
-  const session = sessionOf(runId, source);
+export async function recordJobProgress(db: Db, source: SourceRow, runId: string, receivedAt: number) {
+  const session = sessionOf(runId, source, receivedAt);
   if (await isCancelRequested(db, runId)) {
     await abortSession(session, "cancelled", "Cancelled by an admin");
     throw jobEnded("The job was cancelled");
@@ -285,42 +354,75 @@ export async function recordJobProgress(db: Db, source: SourceRow, runId: string
 }
 
 /** `POST /jobs/:id/fail`: the agent could not produce its stream. */
-export async function failJob(db: Db, source: SourceRow, runId: string, message: string) {
+export async function failJob(db: Db, source: SourceRow, runId: string, message: string, receivedAt: number) {
   // `complete` was accepted (the answer may have been lost): the snapshot is being saved.
   if (completed.get(runId)?.sourceId === source.id) return;
   const session = sessions.get(runId);
-  const text = `The agent reported: ${message.trim() || "an unknown error"}`;
+  // A late `/fail` of an earlier attempt (it arrived before the retry started): the retry goes on.
+  if (session && receivedAt < session.startedAt) return;
+  // The agent was stopped, as for an update of the agent: a restart, not a failure of the backup.
+  // The backup is queued again, whatever its trigger.
+  const stopped = message.trim() === AGENT_STOPPED_MESSAGE;
+  const text = stopped
+    ? "The agent stopped during the upload"
+    : `The agent reported: ${message.trim() || "an unknown error"}`;
   if (session && session.sourceId === source.id) {
     if (session.finishing) return;
-    await abortSession(session, "failed", text);
+    if (stopped) await interruptSession(session, text, "stopped");
+    else await abortSession(session, "failed", text);
     return;
   }
-  // No session (e.g. after a restart of this app): end the run if it still counts as running.
+  // No session (e.g. after a restart of this app): end the run if it still counts as running,
+  // unless it was claimed again after this request arrived (a retry still starting up).
+  const ofThisJob = and(
+    eq(runs.id, runId),
+    eq(runs.sourceId, source.id),
+    lte(runs.startedAt, new Date(receivedAt)),
+  )!;
+  if (stopped) {
+    await endInterruptedRuns(db, ofThisJob, text, "stopped");
+    return;
+  }
   await db
     .update(runs)
     .set({ status: "failed", finishedAt: sql`now()`, error: text.slice(0, 1000) })
-    .where(and(eq(runs.id, runId), eq(runs.sourceId, source.id), eq(runs.status, "running")));
+    .where(and(ofThisJob, eq(runs.status, "running")));
 }
 
-/** Uploads that were running when this process started have no session any more. */
+/**
+ * Uploads that were running when this process started have no session any
+ * more (the process before it ended without stopping them, as after a
+ * crash): a scheduled backup is queued again, once.
+ */
 export async function failOrphanedUploads(db: Db) {
-  const orphaned = await db
-    .update(runs)
-    .set({ status: "failed", finishedAt: sql`now()`, error: "Backups restarted during the upload" })
-    .where(
-      and(
-        eq(runs.kind, "backup"),
-        eq(runs.status, "running"),
-        inArray(runs.sourceId, db.select({ id: sources.id }).from(sources).where(eq(sources.kind, "app"))),
-      ),
-    )
-    .returning({ id: runs.id });
-  if (orphaned.length > 0) logger.warn({ count: orphaned.length }, "uploads ended by a restart");
+  const appSources = db.select({ id: sources.id }).from(sources).where(eq(sources.kind, "app"));
+  const requeued = await endInterruptedRuns(
+    db,
+    and(eq(runs.kind, "backup"), inArray(runs.sourceId, appSources))!,
+    "The web process restarted during the upload",
+    "lost",
+  );
+  if (requeued.length > 0) logger.warn({ count: requeued.length }, "uploads queued again after a restart");
 }
 
-/** Ends every open upload (shutdown). */
-export async function abortAllUploads(reason = "Backups stopped during the upload") {
-  await Promise.allSettled([...sessions.values()].map((session) => abortSession(session, "failed", reason)));
+/**
+ * Ends every open upload when the web process stops (a deploy): uploads that
+ * completed get a little time to save their snapshot; the others stop, and
+ * their backups are queued again, whatever their trigger, for the next web
+ * process.
+ */
+export async function abortAllUploads(reason = "The web process stopped during the upload") {
+  stopping = true;
+  const saving = [...sessions.values()].flatMap((session) => (session.saving ? [session.saving] : []));
+  if (saving.length > 0) {
+    let timer: NodeJS.Timeout | undefined;
+    const grace = new Promise<void>((resolve) => (timer = setTimeout(resolve, SAVE_GRACE_MS)));
+    await Promise.race([Promise.allSettled(saving), grace]);
+    clearTimeout(timer);
+  }
+  await Promise.allSettled(
+    [...sessions.values()].map((session) => interruptSession(session, reason, "stopped")),
+  );
 }
 
 /** Checks open uploads for cancellations by admins (every few seconds, from the web process). */
@@ -336,4 +438,9 @@ export async function sweepCancelledUploads(db: Db) {
 /** Tests only. */
 export function openUploadCount() {
   return sessions.size;
+}
+
+/** Tests only: the web process runs again after abortAllUploads. */
+export function resetStoppingForTests() {
+  stopping = false;
 }

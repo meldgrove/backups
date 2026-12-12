@@ -14,8 +14,9 @@ import { RadioGroup, RadioGroupItem } from "@meldgrove/ui/radio-group";
 import { SecretField } from "@meldgrove/ui/secret-field";
 import { SecretInput } from "@meldgrove/ui/secret-input";
 import { Spinner } from "@meldgrove/ui/spinner";
+import { Textarea } from "@meldgrove/ui/textarea";
 import { HOURLY_STEPS, type Retention } from "@backups/shared/api/schedule";
-import { sourceInputSchema, type Source, type SourceKind } from "@backups/shared/api/sources";
+import { GMAIL_SCOPE, sourceInputSchema, type Source, type SourceKind } from "@backups/shared/api/sources";
 import { describedBy, FormErrors, SwitchField, TextField } from "@/components/form-fields";
 import { useT } from "@/i18n";
 import { ApiError } from "@/lib/api";
@@ -23,25 +24,45 @@ import { errorAt, otherErrors, serverFieldErrors, validate, type FieldErrors } f
 import { targetQuery } from "@/modules/target/api";
 import { useCreateSource, useUpdateSource } from "./api";
 import {
+  addressesOf,
+  fileTypesOf,
   folderRow,
   initialValues,
+  linesOf,
   readServiceAccountKey,
   RETENTION_KEYS,
+  SIZE_UNITS,
   toSourceInput,
   type HourlyStep,
+  type SizeUnit,
   type SourceFormValues,
 } from "./form";
 import { messages } from "./messages";
-import { AgentTokenDialog, useDayName, useRetentionList } from "./parts";
+import { AgentTokenDialog, useDayName, useRetentionText } from "./parts";
 
 /** The OAuth scope the service account needs (domain-wide delegation). */
 export const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly";
 
+/** The read scopes of the HubSpot service key (docs/sources.md lists them too). */
+export const HUBSPOT_SCOPES = [
+  "crm.objects.contacts.read",
+  "crm.objects.companies.read",
+  "crm.objects.deals.read",
+  "crm.objects.tickets.read",
+  "crm.objects.owners.read",
+  "sales-email-read",
+  "crm.schemas.contacts.read",
+  "crm.schemas.companies.read",
+  "crm.schemas.deals.read",
+];
+
 /** Paths of the fields this form shows; other messages go above the buttons. */
 const SHOWN =
-  /^(name|enabled|schedule(\..+)?|retention(\..+)?|config\.(.+)|secrets\.(serviceAccountKey|clientSecret|secretAccessKey))$/;
+  /^(name|enabled|schedule(\..+)?|retention(\..+)?|config\.(.+)|secrets\.(serviceAccountKey|clientSecret|secretAccessKey|token|accessToken))$/;
 
 const RETENTION_LABELS = {
+  last: "keepLast",
+  hourly: "keepHourly",
   daily: "keepDaily",
   weekly: "keepWeekly",
   monthly: "keepMonthly",
@@ -151,11 +172,12 @@ function ScheduleCard({ values, change, errors, timezone }: Part & { timezone: s
 
 function RetentionCard({ values, change, errors }: Part) {
   const t = useT(messages);
-  const retentionList = useRetentionList();
+  const retentionText = useRetentionText();
   const counts = Object.fromEntries(
     RETENTION_KEYS.map((key) => [key, Number(values.retention[key]) || 0]),
   ) as Retention;
-  const summary = retentionList(counts);
+  // Without these, the upkeep can remove an hourly source's snapshots of the same day.
+  const dailyOnly = values.scheduleType === "hourly" && counts.last <= 1 && counts.hourly === 0;
   const error = errorAt(errors, "retention");
   return (
     <Card>
@@ -166,7 +188,7 @@ function RetentionCard({ values, change, errors }: Part) {
         <CardDescription id="retention-hint">{t("retentionHint")}</CardDescription>
       </CardHeader>
       <CardContent className="grid gap-4">
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-6">
           {RETENTION_KEYS.map((key) => (
             <Field key={key} data-invalid={errors[`retention.${key}`] ? true : undefined}>
               <FieldLabel htmlFor={`retention-${key}`}>{t(RETENTION_LABELS[key])}</FieldLabel>
@@ -183,23 +205,91 @@ function RetentionCard({ values, change, errors }: Part) {
             </Field>
           ))}
         </div>
-        <p id="retention-summary" className="text-muted-foreground text-sm" aria-live="polite">
-          {summary ? t("retentionSummary", { list: summary }) : t("retentionNone")}
-        </p>
+        <div id="retention-summary" className="text-muted-foreground grid gap-1 text-sm" aria-live="polite">
+          <p>{retentionText(counts)}</p>
+          {dailyOnly ? <p>{t("retentionHourly")}</p> : null}
+        </div>
         {error ? <FieldError>{error}</FieldError> : null}
       </CardContent>
     </Card>
   );
 }
 
-function DriveCard({ values, change, errors, source }: Part & { source?: Source }) {
+/**
+ * The service account's JSON key (write-only) and what domain-wide
+ * delegation needs: the key's client ID and the scope (Google Drive, Gmail).
+ */
+function ServiceAccountFields({
+  id,
+  scope,
+  stored,
+  values,
+  change,
+  errors,
+}: Part & {
+  id: string;
+  scope: string;
+  stored: { serviceAccountEmail: string | null; serviceAccountClientId: string | null } | null;
+}) {
   const t = useT(messages);
-  const stored = source?.kind === "google_drive" ? source.config : null;
   const pasted = readServiceAccountKey(values.serviceAccountKey);
   const clientId = pasted?.clientId ?? stored?.serviceAccountClientId ?? null;
   const keyError = errors["secrets.serviceAccountKey"];
-  const foldersError = errors["config.scope.folders"];
   const storedEmail = stored?.serviceAccountEmail ?? null;
+  const keyId = `${id}-key`;
+  return (
+    <>
+      <Field data-invalid={keyError ? true : undefined}>
+        <FieldLabel htmlFor={keyId}>{t("serviceAccountKey")}</FieldLabel>
+        <SecretInput
+          id={keyId}
+          autoComplete="off"
+          inputClassName="font-mono text-xs"
+          placeholder={'{ "type": "service_account", … }'}
+          value={values.serviceAccountKey}
+          aria-invalid={keyError ? true : undefined}
+          aria-describedby={describedBy(keyId, true, keyError)}
+          onChange={(event) => change("serviceAccountKey", event.target.value)}
+        />
+        <FieldDescription id={`${keyId}-hint`}>
+          {storedEmail ? t("keyStored", { email: storedEmail }) : t("keyHint")}
+        </FieldDescription>
+        {keyError ? <FieldError id={`${keyId}-error`}>{keyError}</FieldError> : null}
+      </Field>
+      <section
+        className="bg-muted/50 grid gap-3 rounded-lg border p-4 text-sm"
+        aria-labelledby={`${id}-delegation`}
+      >
+        <h3 id={`${id}-delegation`} className="font-medium">
+          {t("delegationTitle")}
+        </h3>
+        <p className="text-muted-foreground">{t("delegationText")}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <code className="bg-background rounded-md border px-2 py-1 font-mono text-xs break-all">
+            {scope}
+          </code>
+          <CopyButton text={scope} />
+        </div>
+        <div className="grid gap-1">
+          <span className="font-medium">{t("clientId")}</span>
+          {clientId ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="bg-background rounded-md border px-2 py-1 font-mono text-xs">{clientId}</code>
+              <CopyButton text={clientId} />
+            </div>
+          ) : (
+            <span className="text-muted-foreground">{t("clientIdUnknown")}</span>
+          )}
+        </div>
+      </section>
+    </>
+  );
+}
+
+function DriveCard({ values, change, errors, source }: Part & { source?: Source }) {
+  const t = useT(messages);
+  const stored = source?.kind === "google_drive" ? source.config : null;
+  const foldersError = errors["config.scope.folders"];
   const setFolder = (index: number, part: "id" | "label", value: string) =>
     change(
       "folders",
@@ -238,8 +328,14 @@ function DriveCard({ values, change, errors, source }: Part & { source?: Source 
               <RadioGroupItem id="scope-folders" value="folders" />
               <Label htmlFor="scope-folders">{t("scopeFolders")}</Label>
             </div>
+            <div className="flex items-center gap-2">
+              <RadioGroupItem id="scope-all-shared-drives" value="all_shared_drives" />
+              <Label htmlFor="scope-all-shared-drives">{t("scopeAllSharedDrives")}</Label>
+            </div>
           </RadioGroup>
-          {values.scopeType === "shared_drive" ? (
+          {values.scopeType === "all_shared_drives" ? (
+            <p className="text-muted-foreground text-sm">{t("allSharedDrivesHint")}</p>
+          ) : values.scopeType === "shared_drive" ? (
             <TextField
               id="drive-id"
               label={t("driveId")}
@@ -324,51 +420,61 @@ function DriveCard({ values, change, errors, source }: Part & { source?: Source 
             </div>
           )}
         </FieldSet>
-        <Field data-invalid={keyError ? true : undefined}>
-          <FieldLabel htmlFor="drive-key">{t("serviceAccountKey")}</FieldLabel>
-          <SecretInput
-            id="drive-key"
+        <ServiceAccountFields
+          id="drive"
+          scope={DRIVE_SCOPE}
+          stored={stored}
+          values={values}
+          change={change}
+          errors={errors}
+        />
+      </CardContent>
+    </Card>
+  );
+}
+
+function GmailCard({ values, change, errors, source }: Part & { source?: Source }) {
+  const t = useT(messages);
+  const stored = source?.kind === "gmail" ? source.config : null;
+  // The first message about the mailboxes; one about an address names it.
+  const key = Object.keys(errors).find((item) => /^config\.users(\.\d+)?$/.test(item));
+  const address = key?.startsWith("config.users.")
+    ? addressesOf(values.users)[Number(key.slice("config.users.".length))]
+    : undefined;
+  const error = key && address ? t("addressError", { address, message: errors[key]! }) : key && errors[key];
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          <h2>{t("gmailTitle")}</h2>
+        </CardTitle>
+        <CardDescription>{t("gmailHelp")}</CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-6">
+        <Field data-invalid={error ? true : undefined}>
+          <FieldLabel htmlFor="gmail-users">{t("mailboxes")}</FieldLabel>
+          <Textarea
+            id="gmail-users"
+            rows={4}
             autoComplete="off"
-            inputClassName="font-mono text-xs"
-            placeholder={'{ "type": "service_account", … }'}
-            value={values.serviceAccountKey}
-            aria-invalid={keyError ? true : undefined}
-            aria-describedby={describedBy("drive-key", true, keyError)}
-            onChange={(event) => change("serviceAccountKey", event.target.value)}
+            spellCheck={false}
+            placeholder={"ada@example.org\ngrace@example.org"}
+            value={values.users}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={describedBy("gmail-users", true, error)}
+            onChange={(event) => change("users", event.target.value)}
           />
-          <FieldDescription id="drive-key-hint">
-            {storedEmail ? t("keyStored", { email: storedEmail }) : t("keyHint")}
-          </FieldDescription>
-          {keyError ? <FieldError id="drive-key-error">{keyError}</FieldError> : null}
+          <FieldDescription id="gmail-users-hint">{t("mailboxesHint")}</FieldDescription>
+          {error ? <FieldError id="gmail-users-error">{error}</FieldError> : null}
         </Field>
-        <section
-          className="bg-muted/50 grid gap-3 rounded-lg border p-4 text-sm"
-          aria-labelledby="delegation"
-        >
-          <h3 id="delegation" className="font-medium">
-            {t("delegationTitle")}
-          </h3>
-          <p className="text-muted-foreground">{t("delegationText")}</p>
-          <div className="flex flex-wrap items-center gap-2">
-            <code className="bg-background rounded-md border px-2 py-1 font-mono text-xs break-all">
-              {DRIVE_SCOPE}
-            </code>
-            <CopyButton text={DRIVE_SCOPE} />
-          </div>
-          <div className="grid gap-1">
-            <span className="font-medium">{t("clientId")}</span>
-            {clientId ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <code className="bg-background rounded-md border px-2 py-1 font-mono text-xs">
-                  {clientId}
-                </code>
-                <CopyButton text={clientId} />
-              </div>
-            ) : (
-              <span className="text-muted-foreground">{t("clientIdUnknown")}</span>
-            )}
-          </div>
-        </section>
+        <ServiceAccountFields
+          id="gmail"
+          scope={GMAIL_SCOPE}
+          stored={stored}
+          values={values}
+          change={change}
+          errors={errors}
+        />
       </CardContent>
     </Card>
   );
@@ -507,6 +613,259 @@ function S3BucketCard({ values, change, errors, source }: Part & { source?: Sour
   );
 }
 
+function GithubCard({ values, change, errors, source }: Part & { source?: Source }) {
+  const t = useT(messages);
+  const hint = source?.kind === "github" ? source.config.tokenHint : null;
+  const repositoriesError = errorAt(errors, "config.repositories");
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          <h2>{t("githubTitle")}</h2>
+        </CardTitle>
+        <CardDescription>{t("githubHelp")}</CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-6">
+        <FieldSet>
+          <FieldLegend variant="label">{t("scope")}</FieldLegend>
+          <RadioGroup
+            value={values.githubScope}
+            onValueChange={(value) => change("githubScope", value as SourceFormValues["githubScope"])}
+            className="flex flex-wrap gap-6"
+          >
+            <div className="flex items-center gap-2">
+              <RadioGroupItem id="github-scope-organization" value="organization" />
+              <Label htmlFor="github-scope-organization">{t("githubScopeOrganization")}</Label>
+            </div>
+            <div className="flex items-center gap-2">
+              <RadioGroupItem id="github-scope-repositories" value="repositories" />
+              <Label htmlFor="github-scope-repositories">{t("githubScopeRepositories")}</Label>
+            </div>
+          </RadioGroup>
+          {values.githubScope === "organization" ? (
+            <TextField
+              id="github-organization"
+              label={t("githubOrganization")}
+              hint={t("githubOrganizationHint")}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="acme"
+              value={values.organization}
+              onChange={(value) => change("organization", value)}
+              error={errors["config.organization"]}
+            />
+          ) : (
+            <Field data-invalid={repositoriesError ? true : undefined}>
+              <FieldLabel htmlFor="github-repositories">{t("githubRepositories")}</FieldLabel>
+              <Textarea
+                id="github-repositories"
+                rows={5}
+                spellCheck={false}
+                autoComplete="off"
+                className="font-mono"
+                placeholder={"acme/website\nacme/handbook"}
+                value={values.repositories}
+                aria-invalid={repositoriesError ? true : undefined}
+                aria-describedby={describedBy("github-repositories", true, repositoriesError)}
+                onChange={(event) => change("repositories", event.target.value)}
+              />
+              <FieldDescription id="github-repositories-hint">{t("githubRepositoriesHint")}</FieldDescription>
+              {repositoriesError ? (
+                <FieldError id="github-repositories-error">{repositoriesError}</FieldError>
+              ) : null}
+            </Field>
+          )}
+        </FieldSet>
+        <SecretField
+          id="github-token"
+          label={t("githubToken")}
+          stored={hint !== null}
+          hint={hint}
+          description={t("githubTokenHint")}
+          value={values.token}
+          onChange={(value) => change("token", value)}
+          error={errors["secrets.token"]}
+        />
+      </CardContent>
+    </Card>
+  );
+}
+
+function HubSpotCard({ values, change, errors, source }: Part & { source?: Source }) {
+  const t = useT(messages);
+  const hint = source?.kind === "hubspot" ? source.config.accessTokenHint : null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          <h2>{t("hubspotTitle")}</h2>
+        </CardTitle>
+        <CardDescription>{t("hubspotHelp")}</CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-6">
+        <section
+          className="bg-muted/50 grid gap-2 rounded-lg border p-4 text-sm"
+          aria-labelledby="hubspot-scopes"
+        >
+          <h3 id="hubspot-scopes" className="font-medium">
+            {t("hubspotScopes")}
+          </h3>
+          <ul className="flex flex-wrap gap-2">
+            {HUBSPOT_SCOPES.map((scope) => (
+              <li key={scope}>
+                <code className="bg-background rounded-md border px-2 py-1 font-mono text-xs">{scope}</code>
+              </li>
+            ))}
+          </ul>
+        </section>
+        <SecretField
+          id="hubspot-token"
+          label={t("accessToken")}
+          stored={hint !== null}
+          hint={hint}
+          placeholder="pat-…"
+          value={values.accessToken}
+          onChange={(value) => change("accessToken", value)}
+          error={errors["secrets.accessToken"]}
+        />
+      </CardContent>
+    </Card>
+  );
+}
+
+function NotionCard({ values, change, errors, source }: Part & { source?: Source }) {
+  const t = useT(messages);
+  const hint = source?.kind === "notion" ? source.config.tokenHint : null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          <h2>{t("notionTitle")}</h2>
+        </CardTitle>
+        <CardDescription>{t("notionHelp")}</CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-6">
+        <ol className="text-muted-foreground grid list-decimal gap-2 pl-5 text-sm">
+          <li>{t("notionStep1")}</li>
+          <li>{t("notionStep2")}</li>
+          <li>{t("notionStep3")}</li>
+        </ol>
+        <SecretField
+          id="notion-token"
+          label={t("notionToken")}
+          stored={hint !== null}
+          hint={hint}
+          description={t("notionTokenHint")}
+          placeholder="ntn_…"
+          value={values.notionToken}
+          onChange={(value) => change("notionToken", value)}
+          error={errors["secrets.token"]}
+        />
+      </CardContent>
+    </Card>
+  );
+}
+
+/** The first message about a list's entries, naming the entry it is about. */
+function listError(
+  errors: FieldErrors,
+  field: string,
+  entries: string[],
+  name: (entry: string, message: string) => string,
+) {
+  const key = Object.keys(errors).find((item) => item === field || item.startsWith(`${field}.`));
+  if (!key) return undefined;
+  const entry = key === field ? undefined : entries[Number(key.slice(field.length + 1))];
+  return entry === undefined ? errors[key] : name(entry, errors[key]!);
+}
+
+/** Files to leave out: Google Drive and S3 buckets by type, folder and size; Notion's files by type. */
+function SkipCard({ values, change, errors, notion }: Part & { notion: boolean }) {
+  const t = useT(messages);
+  const named = (item: string, message: string) => t("skipEntryError", { item, message });
+  const typesError = listError(errors, "config.skip.fileTypes", fileTypesOf(values.skipFileTypes), named);
+  const foldersError = listError(errors, "config.skip.folders", linesOf(values.skipFolders), named);
+  const sizeError = errors["config.skip.largerThan"];
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>
+          <h2>{t("skipTitle")}</h2>
+        </CardTitle>
+        <CardDescription>{notion ? t("skipHelpNotion") : t("skipHelp")}</CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-6">
+        <SwitchField
+          id="skip-videos"
+          label={t("skipVideos")}
+          hint={t("skipVideosHint")}
+          checked={values.skipVideos}
+          onChange={(checked) => change("skipVideos", checked)}
+        />
+        <TextField
+          id="skip-file-types"
+          label={t("skipFileTypes")}
+          hint={t("skipFileTypesHint")}
+          placeholder="psd, iso, zip"
+          autoComplete="off"
+          spellCheck={false}
+          value={values.skipFileTypes}
+          onChange={(value) => change("skipFileTypes", value)}
+          error={typesError}
+        />
+        {notion ? null : (
+          <>
+            <Field data-invalid={foldersError ? true : undefined}>
+              <FieldLabel htmlFor="skip-folders">{t("skipFolders")}</FieldLabel>
+              <Textarea
+                id="skip-folders"
+                rows={3}
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={"Raw footage\nMarketing/Archive"}
+                value={values.skipFolders}
+                aria-invalid={foldersError ? true : undefined}
+                aria-describedby={describedBy("skip-folders", true, foldersError)}
+                onChange={(event) => change("skipFolders", event.target.value)}
+              />
+              <FieldDescription id="skip-folders-hint">{t("skipFoldersHint")}</FieldDescription>
+              {foldersError ? <FieldError id="skip-folders-error">{foldersError}</FieldError> : null}
+            </Field>
+            <Field data-invalid={sizeError ? true : undefined}>
+              <FieldLabel htmlFor="skip-larger-than">{t("skipLargerThan")}</FieldLabel>
+              <div className="flex gap-2">
+                <Input
+                  id="skip-larger-than"
+                  inputMode="decimal"
+                  autoComplete="off"
+                  className="w-32"
+                  value={values.skipLargerThan}
+                  aria-invalid={sizeError ? true : undefined}
+                  aria-describedby={describedBy("skip-larger-than", true, sizeError)}
+                  onChange={(event) => change("skipLargerThan", event.target.value)}
+                />
+                <NativeSelect
+                  aria-label={t("skipUnit")}
+                  value={values.skipUnit}
+                  onChange={(event) => change("skipUnit", event.target.value as SizeUnit)}
+                >
+                  {Object.keys(SIZE_UNITS).map((unit) => (
+                    <NativeSelectOption key={unit} value={unit}>
+                      {unit}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              </div>
+              <FieldDescription id="skip-larger-than-hint">{t("skipLargerThanHint")}</FieldDescription>
+              {sizeError ? <FieldError id="skip-larger-than-error">{sizeError}</FieldError> : null}
+            </Field>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 /** Adds a source of a kind, or changes one (`source`). */
 export function SourceForm({ kind, source }: { kind: SourceKind; source?: Source }) {
   const t = useT(messages);
@@ -595,6 +954,13 @@ export function SourceForm({ kind, source }: { kind: SourceKind; source?: Source
         {kind === "google_drive" ? <DriveCard {...part} source={source} /> : null}
         {kind === "personio" ? <PersonioCard {...part} source={source} /> : null}
         {kind === "s3_bucket" ? <S3BucketCard {...part} source={source} /> : null}
+        {kind === "github" ? <GithubCard {...part} source={source} /> : null}
+        {kind === "hubspot" ? <HubSpotCard {...part} source={source} /> : null}
+        {kind === "gmail" ? <GmailCard {...part} source={source} /> : null}
+        {kind === "notion" ? <NotionCard {...part} source={source} /> : null}
+        {kind === "google_drive" || kind === "s3_bucket" || kind === "notion" ? (
+          <SkipCard {...part} notion={kind === "notion"} />
+        ) : null}
         <FormErrors messages={formMessages} />
         <div className="flex flex-wrap justify-end gap-2">
           <Button

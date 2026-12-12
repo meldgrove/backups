@@ -10,8 +10,8 @@ On a source's page, each snapshot has a **Download** link:
 
 - **Meldgrove app:** a tar file (`backup.tar` of the snapshot) with
   `manifest.json`, `db.dump` and `volumes/<name>/`.
-- **Google Drive, Personio, S3 bucket:** a zip file of the copy at that
-  time.
+- **Google Drive, Personio, S3 bucket, GitHub, HubSpot, Gmail, Notion:** a
+  zip file of the copy at that time.
 
 Every download is in the audit log.
 
@@ -109,6 +109,17 @@ to Drive (drag them into the drive in the browser, or with
 [rclone](https://rclone.org) `copy`). Google Docs, Sheets and Slides come
 back as Office files; Drive converts them when they are opened.
 
+## Gmail
+
+```sh
+restic restore <snapshot> --target ./restore
+```
+
+Each user's mail is under `./restore/data/staging/<source id>/<address>/`:
+`messages/` holds each message as an `.eml` file, which mail programs open;
+`labels.json` names the labels each message had. To put messages back into
+a mailbox, copy them into it with a mail program connected to it over IMAP.
+
 ## S3 bucket
 
 ```sh
@@ -129,6 +140,57 @@ restic restore <snapshot> --target ./restore
 `employees.csv` and `employees.json` hold the people with their
 attributes, `documents/` each person's documents. Personio has no import of
 a whole export: take the records you need from the files.
+
+## GitHub
+
+```sh
+restic restore <snapshot> --target ./restore
+git clone ./restore/data/staging/<source id>/acme/website.bundle website
+```
+
+Each repository is a bundle, `<owner>/<name>.bundle` (its wiki:
+`<owner>/<name>.wiki.bundle`); `git clone` restores every branch and tag. To
+put a repository back on GitHub, create an empty repository and push the
+branches and tags (GitHub refuses the refs of pull requests):
+
+```sh
+git clone --mirror ./restore/data/staging/<source id>/acme/website.bundle website.git
+cd website.git
+git push https://github.com/acme/website.git 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+```
+
+A wiki goes back the same way, to `https://github.com/acme/website.wiki.git`,
+once the repository's wiki has a first page.
+
+## HubSpot
+
+```sh
+restic restore <snapshot> --target ./restore
+```
+
+Each object's records are in `<object>/records-*.ndjson`, one JSON object
+per line; `properties/`, `owners.json` and `pipelines/` explain their
+values, and `associations/` links them (each pair's `labels.json` names
+the association types). HubSpot has no import of a whole
+export: take the records you need. HubSpot's import takes CSV files, for
+example:
+
+```sh
+jq -r '[.id, .properties.email, .properties.firstname, .properties.lastname] | @csv' \
+  contacts/records-*.ndjson > contacts.csv
+```
+
+## Notion
+
+```sh
+restic restore <snapshot> --target ./restore
+```
+
+`index.json` lists every page and database with its title and parent;
+`pages/<page id>/page.json` holds a page's properties and blocks (text
+is in each block's `rich_text`), `pages/<page id>/files/` its files, and
+`data-sources/` the columns of each database. Notion has no import of
+these files: take what you need from them, by hand or with Notion's API.
 
 ## This app (Meldgrove Backups)
 

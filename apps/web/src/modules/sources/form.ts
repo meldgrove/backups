@@ -6,7 +6,7 @@ import {
   type Retention,
   type Schedule,
 } from "@backups/shared/api/schedule";
-import type { DriveScope, Source, SourceInput, SourceKind } from "@backups/shared/api/sources";
+import type { DriveScope, Skip, Source, SourceInput, SourceKind } from "@backups/shared/api/sources";
 
 /*
  * The source form's values (text fields stay strings) and the API input
@@ -15,6 +15,10 @@ import type { DriveScope, Source, SourceInput, SourceKind } from "@backups/share
 
 export type HourlyStep = (typeof HOURLY_STEPS)[number];
 export type FolderRow = { key: number; id: string; label: string };
+
+/** The units of the size limit, as the app shows sizes (1 KB = 1,024 bytes). */
+export const SIZE_UNITS = { MB: 1024 ** 2, GB: 1024 ** 3 } as const;
+export type SizeUnit = keyof typeof SIZE_UNITS;
 
 export type SourceFormValues = {
   name: string;
@@ -31,7 +35,10 @@ export type SourceFormValues = {
   scopeType: DriveScope["type"];
   driveId: string;
   folders: FolderRow[];
+  // Google Drive and Gmail
   serviceAccountKey: string;
+  // Gmail: the addresses, one per line
+  users: string;
   // Personio
   baseUrl: string;
   clientId: string;
@@ -44,9 +51,30 @@ export type SourceFormValues = {
   prefix: string;
   accessKeyId: string;
   secretAccessKey: SecretValue;
+  // GitHub
+  /** Every active repository of an organization, or the ones listed. */
+  githubScope: "organization" | "repositories";
+  organization: string;
+  /** One owner/name per line. */
+  repositories: string;
+  token: SecretValue;
+  // HubSpot
+  accessToken: SecretValue;
+  // Notion
+  notionToken: SecretValue;
+  // Files to skip (Google Drive, S3 bucket; Notion: videos and file types)
+  skipVideos: boolean;
+  /** File types, separated by commas. */
+  skipFileTypes: string;
+  /** Folders, one per line. */
+  skipFolders: string;
+  /** The size limit in `skipUnit`; blank: none. */
+  skipLargerThan: string;
+  skipUnit: SizeUnit;
 };
 
-export const RETENTION_KEYS = ["daily", "weekly", "monthly", "yearly"] as const;
+/** The retention fields, in the form's order. */
+export const RETENTION_KEYS = ["last", "hourly", "daily", "weekly", "monthly", "yearly"] as const;
 export const DEFAULT_PERSONIO_URL = "https://api.personio.de";
 
 let folderKey = 0;
@@ -57,6 +85,8 @@ export function folderRow(id = "", label = ""): FolderRow {
 
 function retentionStrings(retention: Retention): Record<keyof Retention, string> {
   return {
+    last: String(retention.last),
+    hourly: String(retention.hourly),
     daily: String(retention.daily),
     weekly: String(retention.weekly),
     monthly: String(retention.monthly),
@@ -68,8 +98,14 @@ function retentionStrings(retention: Retention): Record<keyof Retention, string>
 export function initialValues(source?: Source): SourceFormValues {
   const schedule = source?.schedule ?? DEFAULT_SCHEDULE;
   const drive = source?.kind === "google_drive" ? source.config : null;
+  const gmail = source?.kind === "gmail" ? source.config : null;
   const personio = source?.kind === "personio" ? source.config : null;
   const s3 = source?.kind === "s3_bucket" ? source.config : null;
+  const github = source?.kind === "github" ? source.config : null;
+  const hubspot = source?.kind === "hubspot" ? source.config : null;
+  const notion = source?.kind === "notion" ? source.config : null;
+  const skip = drive?.skip ?? s3?.skip ?? null;
+  const limit = sizeFields(skip?.largerThan ?? null);
   return {
     name: source?.name ?? "",
     enabled: source?.enabled ?? true,
@@ -87,6 +123,7 @@ export function initialValues(source?: Source): SourceFormValues {
         ? drive.scope.folders.map((folder) => folderRow(folder.id, folder.label))
         : [folderRow()],
     serviceAccountKey: "",
+    users: gmail?.users.join("\n") ?? "",
     baseUrl: personio?.baseUrl ?? DEFAULT_PERSONIO_URL,
     clientId: personio?.clientId ?? "",
     documents: personio?.documents ?? true,
@@ -97,6 +134,63 @@ export function initialValues(source?: Source): SourceFormValues {
     prefix: s3?.prefix ?? "",
     accessKeyId: s3?.accessKeyId ?? "",
     secretAccessKey: initialSecret(s3?.secretAccessKeyHint != null),
+    // A new source backs up an organization: the simpler choice.
+    githubScope: github && github.organization === null ? "repositories" : "organization",
+    organization: github?.organization ?? "",
+    repositories: github?.repositories.join("\n") ?? "",
+    token: initialSecret(github?.tokenHint != null),
+    accessToken: initialSecret(hubspot?.accessTokenHint != null),
+    notionToken: initialSecret(notion?.tokenHint != null),
+    skipVideos: (skip ?? notion?.skip)?.videos ?? false,
+    skipFileTypes: (skip ?? notion?.skip)?.fileTypes.join(", ") ?? "",
+    skipFolders: skip?.folders.join("\n") ?? "",
+    skipLargerThan: limit.value,
+    skipUnit: limit.unit,
+  };
+}
+
+/**
+ * A size limit as the form shows it: in GB when that is at least 1 with at
+ * most two decimals, otherwise in MB; saved again, it is the same limit.
+ */
+export function sizeFields(bytes: number | null): { value: string; unit: SizeUnit } {
+  if (bytes === null) return { value: "", unit: "GB" };
+  for (const unit of ["GB", "MB"] as const) {
+    const value = Number((bytes / SIZE_UNITS[unit]).toFixed(2));
+    if ((unit === "MB" || value >= 1) && Math.round(value * SIZE_UNITS[unit]) === bytes) {
+      return { value: String(value), unit };
+    }
+  }
+  // A size typed with more decimals: exact in MB (1 MB is a power of 2).
+  return { value: String(bytes / SIZE_UNITS.MB), unit: "MB" };
+}
+
+/** The lines of a field, trimmed; blank lines left out. */
+export function linesOf(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+/** The addresses of a list: one per line (spaces, commas and semicolons separate them too). */
+export function addressesOf(text: string): string[] {
+  return text.split(/[\s,;]+/).filter(Boolean);
+}
+
+/** The file types of the field: separated by commas, semicolons or spaces. */
+export function fileTypesOf(text: string): string[] {
+  return text.split(/[\s,;]+/).filter(Boolean);
+}
+
+/** The files to skip, as the form has them; a size that is no number stays invalid (NaN). */
+export function skipOf(values: SourceFormValues): Skip {
+  const size = values.skipLargerThan.trim().replace(",", ".");
+  return {
+    videos: values.skipVideos,
+    fileTypes: fileTypesOf(values.skipFileTypes),
+    folders: linesOf(values.skipFolders),
+    largerThan: size === "" ? null : Math.round(Number(size) * SIZE_UNITS[values.skipUnit]),
   };
 }
 
@@ -124,6 +218,8 @@ export function toSourceInput(kind: SourceKind, values: SourceFormValues): Sourc
     enabled: values.enabled,
     schedule: scheduleOf(values),
     retention: {
+      last: count(values.retention.last),
+      hourly: count(values.retention.hourly),
       daily: count(values.retention.daily),
       weekly: count(values.retention.weekly),
       monthly: count(values.retention.monthly),
@@ -141,8 +237,20 @@ export function toSourceInput(kind: SourceKind, values: SourceFormValues): Sourc
         scope:
           values.scopeType === "shared_drive"
             ? { type: "shared_drive", driveId: values.driveId }
-            : { type: "folders", folders: values.folders.map(({ id, label }) => ({ id, label })) },
+            : values.scopeType === "all_shared_drives"
+              ? { type: "all_shared_drives" }
+              : { type: "folders", folders: values.folders.map(({ id, label }) => ({ id, label })) },
+        skip: skipOf(values),
       },
+      secrets: key ? { serviceAccountKey: key } : {},
+    };
+  }
+  if (kind === "gmail") {
+    const key = values.serviceAccountKey.trim();
+    return {
+      ...base,
+      kind,
+      config: { users: addressesOf(values.users) },
       secrets: key ? { serviceAccountKey: key } : {},
     };
   }
@@ -157,9 +265,31 @@ export function toSourceInput(kind: SourceKind, values: SourceFormValues): Sourc
         bucket: values.bucket,
         prefix: values.prefix,
         accessKeyId: values.accessKeyId,
+        skip: skipOf(values),
       },
       secrets: secret ? { secretAccessKey: secret } : {},
     };
+  }
+  if (kind === "github") {
+    const token = secretPayload(values.token);
+    return {
+      ...base,
+      kind,
+      config:
+        values.githubScope === "organization"
+          ? { organization: values.organization, repositories: [] }
+          : { organization: null, repositories: linesOf(values.repositories) },
+      secrets: token ? { token } : {},
+    };
+  }
+  if (kind === "hubspot") {
+    const token = secretPayload(values.accessToken);
+    return { ...base, kind, config: {}, secrets: token ? { accessToken: token } : {} };
+  }
+  if (kind === "notion") {
+    const token = secretPayload(values.notionToken);
+    const { videos, fileTypes } = skipOf(values);
+    return { ...base, kind, config: { skip: { videos, fileTypes } }, secrets: token ? { token } : {} };
   }
   const secret = secretPayload(values.clientSecret);
   return {
@@ -183,13 +313,20 @@ export function sourceToInput(source: Source, changes: { enabled?: boolean } = {
     return {
       ...base,
       kind: "google_drive",
-      config: { subject: source.config.subject, scope: source.config.scope },
+      config: { subject: source.config.subject, scope: source.config.scope, skip: source.config.skip },
     };
   }
+  if (source.kind === "gmail") return { ...base, kind: "gmail", config: { users: source.config.users } };
   if (source.kind === "s3_bucket") {
-    const { endpoint, region, bucket, prefix, accessKeyId } = source.config;
-    return { ...base, kind: "s3_bucket", config: { endpoint, region, bucket, prefix, accessKeyId } };
+    const { endpoint, region, bucket, prefix, accessKeyId, skip } = source.config;
+    return { ...base, kind: "s3_bucket", config: { endpoint, region, bucket, prefix, accessKeyId, skip } };
   }
+  if (source.kind === "github") {
+    const { organization, repositories } = source.config;
+    return { ...base, kind: "github", config: { organization, repositories } };
+  }
+  if (source.kind === "hubspot") return { ...base, kind: "hubspot", config: {} };
+  if (source.kind === "notion") return { ...base, kind: "notion", config: { skip: source.config.skip } };
   return {
     ...base,
     kind: "personio",

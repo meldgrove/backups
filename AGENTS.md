@@ -1,7 +1,8 @@
 # AGENTS.md
 
 Meldgrove Backups backs up an organization's vital data (Meldgrove apps
-through their backup agent, Google Drive, Personio, S3 buckets) into one restic
+through their backup agent, Google Drive, Gmail, Personio, S3 buckets, GitHub,
+HubSpot and Notion) into one restic
 repository in S3-compatible storage. User documentation is in `docs/`;
 contributor setup is in `CONTRIBUTING.md`; how it works inside is in
 `docs/architecture.md`.
@@ -23,7 +24,7 @@ npm workspaces, Node.js 26, strict TypeScript.
 One Docker image runs every process: `APP_ROLE` = `all | web | worker | migrate`;
 its command `cli …` runs the operator command (`cli settings`, `cli target`,
 `cli sources`, `cli tokens`).
-It contains restic, rclone and pg_dump 18.
+It contains restic, rclone, git and pg_dump 18.
 
 ## Layout
 
@@ -38,10 +39,11 @@ apps/server/src/
   target/          the bucket and repository (target.ts), the bucket's protection settings
   sources/         sources (service.ts; manage.ts: delete, test, back up now), schedules
                    and status, the agents' uploads
-                   (agent.ts), Google Drive and S3 buckets (rclone), Personio (API export)
-  runs/            runs: create, log, finish, cancel
+                   (agent.ts), Google Drive and S3 buckets (rclone), GitHub (git), Gmail,
+                   HubSpot, Notion and Personio (their APIs)
+  runs/            runs: create, log, finish, cancel, end the runs a restart interrupted
   worker/          planning runs, executing them one at a time, the daily upkeep
-  alerts/          email alerts and the heartbeat
+  alerts/          email and Slack alerts and the heartbeat
   http/            app factory, middleware, errors
   modules/         one file per API area: routes
 apps/web/src/      web app; modules/<area> holds each area's pages; app/navigation.ts
@@ -63,6 +65,13 @@ packages/shared/src/  contracts, schedules
 - **No incomplete snapshots:** restic's input closes only after the agent's
   totals match; otherwise restic is stopped. A Google Drive copy that failed
   as a whole is never backed up as if it were current.
+- **Snapshots by tag:** select and group a source's snapshots by its tag
+  (`source:<id>`), never by host. A taken-over repository holds snapshots
+  with another host name than `SNAPSHOT_HOST`.
+- **Restarts:** a deploy may restart `web` and `worker` at any time. A run
+  that a deploy stops (`SIGTERM`) is queued again, whatever its trigger and
+  however often; a scheduled run that a crash left running is queued again
+  once (`endInterruptedRuns`). Keep that when changing how runs start or end.
 - **Secrets** (S3 keys, the repository password, service account keys,
   client secrets, the SMTP password) are stored with `encryptSecret`
   (`ENCRYPTION_KEY`), never returned (the API shows hints) and never logged.
