@@ -33,9 +33,9 @@ Each [release](https://github.com/meldgrove/backups/releases) publishes the
 image `ghcr.io/meldgrove/backups` for linux/amd64 and linux/arm64, tagged
 with its version (`0.1.0`), its series (`0.1`; from 1.0.0 the major version,
 `1`) and `latest`. A release that needs manual steps starts a new series, so
-the releases within a series install without anyone acting. Every change on
-`main` whose checks pass is published as a preview, tagged `0.1.1-preview.3`
-(three changes after 0.1.0) and `preview`.
+the releases within a series install without anyone acting. After CI passes,
+development images get a version such as `0.1.1-main.3` for one-time manual
+installation. Release candidates use `-rc.N`.
 
 | File                    | Contains                                                                           |
 | ----------------------- | ---------------------------------------------------------------------------------- |
@@ -377,14 +377,17 @@ next time; start it by hand with **Back up now**.
 ## Automatic updates
 
 The `updater` service ([meldgrove/updater](https://github.com/meldgrove/updater))
-keeps the app current, in one of two channels:
+checks for new releases.
 
-- **Stable** (default): releases. A release in the running series installs
-  automatically once it has been out for three days (`UPDATE_COOLDOWN`). A
-  release with upgrade steps starts a new series: the app shows it, but it
-  never installs on its own.
-- **Preview**: every change on `main` as soon as its checks pass, before it
-  is released. Previews install within the hour.
+Keep automatic updates on **Stable**. On older installations, switch
+Preview to Stable and disable external hooks that follow development
+images. The old `preview` tag stays frozen. Before changing versions,
+check the upgrade steps and database compatibility. Do not downgrade
+a migrated database.
+
+A Stable release in the installed series installs after three days by
+default (`UPDATE_COOLDOWN`). Releases that need upgrade steps start a
+new series and wait for an operator.
 
 Set `UPDATE_WINDOW` (such as `05:30-07:00`, in the time zone `TZ`) outside
 all backup times and the daily upkeep: an update restarts `web` and
@@ -392,7 +395,7 @@ all backup times and the daily upkeep: an update restarts `web` and
 apps have update windows of their own: each app's backup should finish
 before its app's `UPDATE_WINDOW`, because automatic updates run the app's
 migrations without anyone present ([Sources](sources.md#meldgrove-apps)).
-Admins see an update icon in the header and choose the channel under
+Admins see an update icon in the header and check the settings under
 **Settings → Updates**.
 
 ### Setup on the server

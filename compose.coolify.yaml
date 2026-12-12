@@ -5,7 +5,7 @@
 # publishes no port, only `expose:` 3000 (Coolify's proxy reaches it over the
 # Docker network; assign the domain to `web`, port 3000), every deploy pulls
 # the images again (the tag in BACKUPS_VERSION moves: a series such as 0.1,
-# latest or preview), and `updater` calls Coolify's deploy link.
+# or latest), and `updater` calls Coolify's deploy link.
 #
 # PostgreSQL is a separate Coolify resource; set DATABASE_URL to its internal
 # URL. The proxy must accept request bodies of 16 MiB (the agents' parts).
