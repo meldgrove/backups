@@ -1,15 +1,17 @@
 // Runs only on the internal drill networks. The fixture signs real OIDC responses
-// for two synthetic people. No production provider, session or application key.
+// for synthetic staff. No production provider, session or application key.
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
-import { createServer } from "node:http";
+import { createServer } from "node:https";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 
 const [app, phase] = process.argv.slice(2);
 const hub = app === "hub";
-const fresh = phase === "seed";
-const base = "http://" + app + (fresh ? "" : "-new") + ":3000";
-const issuer = "http://probe:8080";
+const crm = app === "crm";
+const fresh = phase === "seed" || phase === "invite";
+const host = app + (fresh ? "" : "-new") + ":3000";
+const base = "https://" + host;
+const issuer = "https://probe:8080";
 const previous = JSON.parse(readFileSync(0, "utf8"));
 const random = () => randomBytes(32).toString("base64url");
 const hash = (data) => createHash("sha256").update(data).digest("hex");
@@ -23,7 +25,8 @@ function check(condition, message) {
   if (!condition) throw Error(message);
 }
 
-const identity = createServer(async (req, res) => {
+const tls = { key: readFileSync("/tmp/issuer.key"), cert: readFileSync("/ca/issuer.pem") };
+const identity = createServer(tls, async (req, res) => {
   function json(data, status = 200) {
     res.writeHead(status, { "content-type": "application/json" });
     res.end(JSON.stringify(data));
@@ -46,6 +49,14 @@ const identity = createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
   const form = new URLSearchParams(body);
+  const secret = process.env.OIDC_CLIENT_SECRET;
+  const basic = "Basic " + Buffer.from("recovery:" + secret).toString("base64");
+  if (
+    !secret ||
+    (req.headers.authorization !== basic &&
+      (form.get("client_id") !== "recovery" || form.get("client_secret") !== secret))
+  )
+    return json({}, 401);
   const grant = codes.get(form.get("code"));
   codes.delete(form.get("code"));
   const challenge = createHash("sha256")
@@ -77,7 +88,13 @@ function browser(initial = "") {
       headers["content-type"] = "application/json";
       body = JSON.stringify(body);
     }
-    const result = await fetch(new URL(path, base), { method, headers, body, redirect: "manual" });
+    // Talk to the web process on the private network as its reverse proxy
+    // would, preserving the public origin used for redirects and cookies.
+    const url = new URL(path, base);
+    check(url.origin === base, "Unexpected application origin");
+    headers["x-forwarded-proto"] = url.protocol.slice(0, -1);
+    url.protocol = "http:";
+    const result = await fetch(url, { method, headers, body, redirect: "manual" });
     check(result.status === expected, method + " " + path.split("?")[0] + " returned " + result.status);
     const cookies = result.headers.getSetCookie().map((c) => c.split(";")[0]);
     if (cookies.length) cookie = cookies.join("; ");
@@ -87,7 +104,7 @@ function browser(initial = "") {
   return { send, api, session: () => cookie };
 }
 
-async function signIn(name) {
+async function signIn(name, { subject = name, deny = false } = {}) {
   const b = browser();
   const start = await b.api("/api/auth/sign-in/social", "POST", {
     provider: "oidc",
@@ -105,11 +122,11 @@ async function signIn(name) {
   );
   const code = random();
   const profile = {
-    sub: name,
+    sub: subject,
     name,
     email: name + "@example.org",
     email_verified: true,
-    groups: name === "alex" ? ["/hub-admins", "/teams/Editors"] : ["/hub"],
+    ...(hub && { groups: name === "alex" ? ["/hub-admins", "/teams/Editors"] : ["/hub"] }),
   };
   codes.set(code, {
     profile,
@@ -117,43 +134,90 @@ async function signIn(name) {
     challenge: params.get("code_challenge"),
     nonce: params.get("nonce") ?? undefined,
   });
-  await b.send(
+  const response = await b.send(
     callback + "?" + new URLSearchParams({ code, state: params.get("state") }),
     "GET",
     undefined,
     302,
   );
+  check(!codes.has(code), "Missing OIDC token exchange");
+  if (deny) {
+    if (crm)
+      check(response.headers.get("location") === base + "/login?error=access_denied", "Expected OIDC denial");
+    await b.send("/api/v1/me", "GET", undefined, 401);
+    return;
+  }
   const me = await b.api("/api/v1/me");
-  const user = hub ? me : me.user;
+  const user = crm ? me.user : me;
   check(user.email === profile.email, "Wrong account");
-  return { ...b, user };
+  if (crm) check(me.security.oidc === "local", "Lost local role policy");
+  return { ...b, user, teams: me.teams };
 }
 
 async function exercise() {
-  if (fresh && !hub) {
-    await browser().send("/api/v1/setup", "POST", {
-      name: "Alex",
-      email: "alex@example.org",
-      password: random(),
-      organizationName: "Sample",
-    });
-  }
   // An old cookie exercises the original signing key. Then perform fresh sign-ins.
   if (phase === "signature") {
-    await browser(previous.cookie).send("/api/v1/me");
+    const me = await browser(previous.cookie).api("/api/v1/me");
+    check((crm ? me.user : me).id === previous.owner, "Restored session changed accounts");
     return { verified: true };
   }
-  if (!fresh) await browser(previous.cookie).send("/api/v1/me", "GET", undefined, 401);
+  if (crm) {
+    const auth = await browser().api("/api/v1/auth-config");
+    check(!auth.passwordLogin && auth.sso.enabled, "Expected OIDC-only sign-in");
+    await browser().send("/api/auth/sign-in/email", "POST", {}, 403);
+  }
+  if (previous.cookie) await browser(previous.cookie).send("/api/v1/me", "GET", undefined, 401);
   const owner = await signIn("alex");
+  if (phase === "invite") {
+    const team = await owner.api("/api/v1/teams", "POST", { name: "Reviewers" });
+    const { user } = await owner.api("/api/v1/users", "POST", {
+      name: "Kim",
+      email: "kim@example.org",
+      role: "viewer",
+      teams: [{ id: team.id, lead: true }],
+    });
+    await signIn("kim", { deny: true });
+    return { owner: owner.user.id, outsider: user.id, team: team.id, cookie: owner.session() };
+  }
+  // A verified email does not entitle an unfamiliar subject to this account.
+  await signIn("alex", { subject: "unmapped", deny: true });
+  if (app === "backups") {
+    await signIn("kim", { deny: true });
+    check(owner.user.isAdmin && (fresh || owner.user.id === previous.owner), "Lost Backups administrator");
+    const sources = await owner.api("/api/v1/sources");
+    check(
+      sources.items
+        .map((s) => s.name)
+        .sort()
+        .join(",") === "crm,hub",
+      "Wrong catalogue sources",
+    );
+    return { owner: owner.user.id, cookie: owner.session() };
+  }
+  // An old denial must survive a new token containing the member group.
+  if (hub) await signIn("pat", { deny: true });
   const outsider = await signIn("kim");
-  check(owner.user.role === "admin" && outsider.user.role !== "admin", "Wrong roles");
-  const proof = fresh
-    ? { cookie: owner.session(), owner: owner.user.id, outsider: outsider.user.id, credential: random() }
-    : previous;
+  check(owner.user.role === "admin" && outsider.user.role === (hub ? "member" : "viewer"), "Wrong roles");
+  const [team] = hub ? owner.teams : outsider.teams;
   check(
-    owner.user.id === proof.owner && outsider.user.id === proof.outsider,
-    "Identity or ownership changed",
+    team?.name === (hub ? "Editors" : "Reviewers") && (hub || team.role === "lead"),
+    "Wrong team assignment",
   );
+  if (previous.team) check(previous.team === team.id, "Team changed");
+  if (previous.owner)
+    check(
+      previous.owner === owner.user.id && previous.outsider === outsider.user.id,
+      "Identity or ownership changed",
+    );
+  const proof = fresh
+    ? {
+        cookie: owner.session(),
+        owner: owner.user.id,
+        outsider: outsider.user.id,
+        credential: random(),
+        team: team.id,
+      }
+    : previous;
   if (hub) {
     const space = "/api/v1/handbook/spaces/proof";
     if (fresh) {

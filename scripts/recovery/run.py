@@ -17,6 +17,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PROJECT = "mg-recovery-" + secrets.token_hex(6)
 APPS = ("hub", "crm")
+LOCAL_POLICY = {
+    "mode": "local",
+    "issuer": "https://probe:8080",
+    "clientId": "recovery",
+    "maxAgeSeconds": 600,
+}
 ENV = {key: os.environ[key] for key in ("HOME", "PATH")}
 ENV["COMPOSE_DISABLE_ENV_FILE"] = "1"
 # Never inherit the operator's active Docker context (potentially remote).
@@ -86,28 +92,141 @@ def cli(*command, body=None):
     return execute("backups", "node", "apps/server/dist/cli.mjs", *command, data=data).decode()
 
 
-def probe(app, proof=None, phase="verify"):
+def probe(app, phase, proof=None):
     return json.loads(
         execute(
             "probe",
             "node",
             "/probe.mjs",
             app,
-            phase if proof else "seed",
+            phase,
             data=json.dumps(proof or {}).encode(),
         )
     )
 
 
+def prepare_issuer():
+    # Trust a temporary HTTPS issuer only in this project. The private key
+    # goes straight to the probe's tmpfs. The apps only mount the certificate.
+    pem = subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=probe",
+            "-addext",
+            "subjectAltName=DNS:probe",
+            "-keyout",
+            "-",
+            "-out",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+    ).stdout
+    key, header, certificate = pem.partition(b"-----BEGIN CERTIFICATE-----")
+    require(header and b"PRIVATE KEY" not in certificate, "Missing issuer certificate")
+    execute("probe", "sh", "-c", "umask 077; cat > /tmp/issuer.key", data=key)
+    execute("probe", "sh", "-c", "umask 022; cat > /ca/issuer.pem", data=header + certificate)
+
+
+def map_hub():
+    def people(*command, data=b""):
+        return json.loads(
+            once("hub", "node", "apps/server/dist/cli.mjs", "people", *command, data=data)
+        )
+
+    mapping = people("inventory")
+    subjects = {person["from"]: person for person in mapping["people"]}
+    require(
+        mapping["source"] is None
+        and mapping["target"]
+        == {"issuer": "https://probe:8080", "client": "recovery", "mode": "oidc"}
+        and set(subjects) == {"old-alex", "pat"}
+        and not mapping["teams"],
+        "Unexpected Hub inventory",
+    )
+    subjects["old-alex"].update(to="alex", reviewed=True)
+    subjects["pat"].update(to="pat", reviewed=True)
+    data = json.dumps(mapping).encode()
+    plan = people("map", data=data)
+    require(not plan["applied"] and plan["people"] == 2, "Unexpected Hub mapping")
+    result = people("map", "--apply", plan["checksum"], data=data)
+    require(result["applied"], "Hub mapping not applied")
+    return subjects["old-alex"]["id"]
+
+
+def map_backups():
+    require(json.loads(cli("staff", "status"))["mode"] == "locked", "Expected locked Backups")
+    mapping = {
+        "policy": LOCAL_POLICY,
+        "admins": [{"subject": "alex", "email": "alex@example.org"}],
+    }
+    plan = json.loads(cli("staff", "plan", body=mapping))
+    require(plan["admins"] == ["new"] and not plan["unassigned"], "Unexpected Backups mapping")
+    result = json.loads(cli("staff", "apply", "--review", plan["review"], body=mapping))
+    status = json.loads(cli("staff", "status"))
+    require(
+        status["revision"] == result["revision"]
+        and status["configured"]
+        and status["mode"] == "local"
+        and len(status["people"]) == 1,
+        "Backups mapping not applied",
+    )
+    return status["people"][0]["id"]
+
+
+def map_crm(**mapping):
+    data = json.dumps({"policy": LOCAL_POLICY, **mapping}).encode()
+
+    def staff(*command):
+        return json.loads(
+            execute("crm", "node", "apps/server/dist/cli.mjs", "staff", *command, data=data)
+        )
+
+    plan = staff("plan")
+    require(
+        plan["mode"] == "local"
+        and plan["linked"] == (1 if "bootstrap" in mapping else 2)
+        and not plan["unassigned"],
+        "Unexpected CRM mapping",
+    )
+    result = staff("apply", "--review", plan["review"])
+    require(result["mode"] == "local" and result["revision"], "CRM mapping not applied")
+
+
+def prepare_crm():
+    require(sql("crm-db", "SELECT count(*) FROM staff_policies") == "0", "Expected locked CRM")
+    map_crm(links=[], bootstrap={"subject": "alex", "name": "Alex", "email": "alex@example.org"})
+    invited = probe("crm", "invite")
+    map_crm(
+        links=[
+            {"subject": "alex", "userId": invited["owner"]},
+            {"subject": "kim", "userId": invited["outsider"]},
+        ]
+    )
+    return invited
+
+
 def prepare():
     print(f"Starting isolated project {PROJECT}", file=sys.stderr, flush=True)
     up("hub-db", "crm-db", "catalog", "s3", "probe", "reader")
+    prepare_issuer()
     # Exercise an optional extension as well as the default CRM extensions.
     sql("hub-db", "CREATE EXTENSION IF NOT EXISTS vector")
     once("create-bucket")
+    once("hub", "node", "--input-type=module", "-", data=(HERE / "legacy-hub.mjs").read_bytes())
     for app in ("backups", *APPS):
         once(app, "migrate")
+    hub_owner = map_hub()
     up("backups", *APPS)
+    administrator = map_backups()
     cli(
         "settings",
         "apply",
@@ -124,11 +243,13 @@ def prepare():
     fixtures = {}
     for app in APPS:
         print(f"Testing source sign-in and private records on {app}", file=sys.stderr, flush=True)
-        proof = probe(app)
+        proof = probe(app, "seed", prepare_crm() if app == "crm" else None)
+        if app == "hub":
+            require(proof["owner"] == hub_owner, "Replaced the reviewed Hub account")
         password = ENV[app.upper() + "_READER"]
         # Graphile Worker's private queues use row-level security. In this
         # disposable, single-app cluster the reader must see them for pg_dump.
-        schemas = "public, drizzle" + (", graphile_worker" if app == "crm" else "")
+        schemas = "public, drizzle, " + ("graphile_worker" if app == "crm" else "hub_retired_work")
         access = "BYPASSRLS" if app == "crm" else ""
         sql(
             app + "-db",
@@ -166,14 +287,25 @@ def prepare():
         kit["AWS_SECRET_ACCESS_KEY"] == ENV["S3_SECRET"], "Recovery kit missing bucket credentials"
     )
     cli("target", "confirm-recovery-kit")
-    return fixtures, kit
+    catalog_proof = probe("backups", "seed")
+    require(catalog_proof["owner"] == administrator, "Unexpected Backups administrator")
+    return fixtures, kit, catalog_proof
 
 
-def state(app, db):
+def state(app, db, *, reconciled=False):
     # A digest covers complete rows, including owner IDs and encrypted fields.
-    tables = ["users", "settings"]
+    tables = [
+        "users",
+        "settings",
+        "accounts",
+        "teams",
+        "app_switch_links",
+        "drizzle.__drizzle_migrations",
+    ]
     tables += (
         [
+            "user_teams",
+            "hub_retired_work.records",
             "handbook_spaces",
             "handbook_pages",
             "handbook_files",
@@ -182,7 +314,20 @@ def state(app, db):
             "knowledge_queue",
         ]
         if app == "hub"
-        else ["contacts", "outbound_messages", "webhook_deliveries", "hub_grants"]
+        else [
+            "staff_policies",
+            "staff_links",
+            "team_members",
+            "invitations",
+            "contacts",
+            "outbound_messages",
+            "webhook_deliveries",
+            "hub_grants",
+            "appointment_archive",
+            "attendance_sources",
+            "attendance_occurrences",
+            "attendance_evidence",
+        ]
     )
     checks = [
         f"SELECT '{table}',count(*),encode(sha256(convert_to(coalesce(string_agg(row_to_json(t)::text,'' "
@@ -191,14 +336,59 @@ def state(app, db):
     ]
     rows = sql(db, ";".join(checks)).splitlines()
     counts = {table: int(count) for table, count, _ in (r.split("|") for r in rows)}
-    require(counts["users"] == 2, "Unexpected number of staff accounts")
+    require(counts["users"] == (3 if app == "hub" else 2), "Unexpected number of staff accounts")
+    require(counts["app_switch_links"] == 0, "Unexpected linked app session")
     if app == "hub":
         require(counts["handbook_files"] == counts["handbook_pages"] == 1, "Missing upload or page")
         require(counts["connections"] == 0, "Unexpected external account")
+        require(counts["user_teams"] == 1, "Unexpected Hub team access")
+        archived = sql(
+            db,
+            """
+            SELECT count(*) FROM hub_retired_work.records r JOIN users u ON r.owner_id = u.id
+            WHERE r.kind='task' AND r.visibility='private' AND r.payload #>> '{task,title}'='Private proof'
+              AND u.directory_id='pat' AND u.staff_disabled AND u.role IS NULL
+              AND NOT has_table_privilege('public','hub_retired_work.records','SELECT')
+        """,
+        )
+        require(
+            counts["hub_retired_work.records"] == int(archived) == 1,
+            "Lost private Hub archive or owner",
+        )
     else:
         require(counts["contacts"] == 1, "Missing CRM import")
         require(
-            counts["outbound_messages"] == counts["webhook_deliveries"] == 0, "Unexpected delivery"
+            sql(
+                db,
+                "SELECT to_regclass('public.events') IS NULL AND to_regclass('public.meetings') IS NULL",
+            )
+            == "t",
+            "CRM still has retired event or appointment tables",
+        )
+        require(
+            counts["staff_policies"] == 2
+            and counts["staff_links"] == 3
+            and counts["team_members"] == 1
+            and counts["accounts"] == 0,
+            "Unexpected CRM identity state",
+        )
+        revoked = sql(db, "SELECT count(*) FROM invitations WHERE revoked_at IS NOT NULL")
+        require(counts["invitations"] == int(revoked) == 1, "The old invitation is still valid")
+        # A reviewed mapping revokes the invitation, but its email job is
+        # still pending. Prove that nobody sent it before we reconcile it.
+        pending = sql(
+            db,
+            """
+            SELECT count(*) FROM outbound_messages m JOIN graphile_worker.jobs j
+              ON j.key = 'outbound:' || m.id AND j.task_identifier = 'email.send-outbound'
+            WHERE m.kind='invitation' AND m.to_email='kim@example.org' AND m.status='pending'
+              AND m.attempts=0 AND m.sent_at IS NULL AND j.attempts=0 AND j.locked_at IS NULL
+        """,
+        )
+        require(
+            counts["outbound_messages"] == int(pending) == (0 if reconciled else 1)
+            and counts["webhook_deliveries"] == 0,
+            "Unexpected CRM delivery state",
         )
     require(
         counts["oauth_grants" if app == "hub" else "hub_grants"] == 0, "Unexpected delegated access"
@@ -262,7 +452,7 @@ def unpack(app, archive, proof):
         "Snapshot came from a different installation",
     )
     require(
-        {"AUTH_SECRET", "ENCRYPTION_KEY"} <= set(manifest["app"]["secrets"]),
+        {"AUTH_SECRET", "ENCRYPTION_KEY", "OIDC_CLIENT_SECRET"} <= set(manifest["app"]["secrets"]),
         "Missing key inventory",
     )
     for key in ("AUTH_SECRET", "ENCRYPTION_KEY"):
@@ -352,12 +542,36 @@ def restore(app, fixture, kit):
         "No visible startup failure for a missing key",
     )
     up(target)
-    require(probe(app, fixture["proof"], "signature")["verified"], "Signing key check failed")
+    require(probe(app, "signature", fixture["proof"])["verified"], "Signing key check failed")
     # Simulate the operator reconciling logouts since the snapshot. Only the
     # new, isolated database is changed. Old sessions must no longer work.
     sql(db, "DELETE FROM sessions")
-    require(probe(app, fixture["proof"])["verified"], "Restored application checks failed")
-    state(app, db)
+    if app == "crm":
+        # Discard this obsolete email only in the disposable restored copy.
+        # No worker runs in either installation.
+        sql(
+            db,
+            """
+            BEGIN;
+            SELECT graphile_worker.remove_job('outbound:' || id) FROM outbound_messages
+              WHERE kind='invitation' AND to_email='kim@example.org' AND status='pending';
+            DELETE FROM outbound_messages
+              WHERE kind='invitation' AND to_email='kim@example.org' AND status='pending';
+            COMMIT;
+        """,
+        )
+        require(
+            sql(
+                db,
+                "SELECT count(*) FROM graphile_worker.jobs WHERE task_identifier='email.send-outbound'",
+            )
+            == "0",
+            "Invitation job still scheduled",
+        )
+    require(
+        probe(app, "verify", fixture["proof"])["verified"], "Restored application checks failed"
+    )
+    state(app, db, reconciled=True)
     age = datetime.now(UTC) - datetime.fromisoformat(manifest["createdAt"])
     return {
         "image": manifest["app"]["image"],
@@ -377,6 +591,9 @@ def restore(app, fixture, kit):
             "unknown agent token refused",
             "old signing key",
             "fresh OIDC",
+            "reviewed staff mapping",
+            "unmapped subject refused",
+            "roles and team membership",
             "owner",
             "outsider refused",
             "missing key refused",
@@ -384,7 +601,12 @@ def restore(app, fixture, kit):
             "matching data",
             "session revocation",
             "no external deliveries",
-        ],
+        ]
+        + (
+            ["password login refused", "obsolete invitation removed"]
+            if app == "crm"
+            else ["disabled account refused", "private work archive and owner"]
+        ),
     }
 
 
@@ -392,7 +614,7 @@ def kit_values(text):
     return dict(re.findall(r"^  ((?:RESTIC|AWS)_[A-Z_]+)=(.+)$", text, re.MULTILINE))
 
 
-def prove_catalog(kit):
+def prove_catalog(kit, proof):
     # The catalogue has its own encryption key. Read a protected copy without
     # either application, the original Backups server or its database running.
     up("catalog-new")
@@ -409,27 +631,22 @@ def prove_catalog(kit):
         "app",
         data=dump,
     )
-    variables = {
-        "APP_URL": "http://backups:3000",
-        "OIDC_ISSUER": "http://probe:8080",
-        "OIDC_CLIENT_ID": "recovery",
-        "OIDC_CLIENT_SECRET": ENV["OIDC_SECRET"],
-        "AUTH_SECRET": ENV["BACKUPS_AUTH"],
-        "ENCRYPTION_KEY": ENV["BACKUPS_KEY"],
-        "DATABASE_URL": "postgres://app:" + ENV["DB_PASSWORD"] + "@catalog-new:5432/app",
-    }
-    output = execute(
-        "reader", "node", "apps/server/dist/cli.mjs", "target", "recovery-kit", variables=variables
-    )
+    # Recovery itself stays possible before sign-in or web access is available.
+    output = once("backups-new", "cli", "target", "recovery-kit")
     require(kit_values(output.decode()) == kit, "Restored catalogue cannot open its repository")
     require(
         sql("catalog-new", "SELECT count(*) FROM runs WHERE status='succeeded'") == "2",
         "The restored catalogue does not contain both application snapshots",
     )
+    up("backups-new")
+    require(probe("backups", "signature", proof)["verified"], "Lost Backups signing key")
+    sql("catalog-new", "DELETE FROM sessions")
+    require(probe("backups", "verify", proof)["verified"], "Restored administrator check failed")
+    compose("stop", "-t", "5", "backups-new", "catalog-new")
 
 
 def main():
-    fixtures, kit = prepare()
+    fixtures, kit, catalog_proof = prepare()
     # Quiesce both installations. The read-only agents and Backups remain online.
     compose("stop", "-t", "5", *APPS)
     for app, fixture in fixtures.items():
@@ -438,7 +655,7 @@ def main():
         fixture["snapshot"] = backup(app, fixture)
     compose("stop", "-t", "5", "backups")
     catalog = execute("catalog", "pg_dump", "--format=custom", "--compress=0", "-U", "app", "app")
-    for key in ["BACKUPS_AUTH", "BACKUPS_KEY", "S3_SECRET"]:
+    for key in ["BACKUPS_AUTH", "BACKUPS_KEY", "S3_SECRET", "OIDC_SECRET"]:
         require(ENV[key].encode() not in catalog, "Plaintext secret in catalogue")
     require(kit["RESTIC_PASSWORD"].encode() not in catalog, "Unencrypted repository password")
     restic(
@@ -455,10 +672,16 @@ def main():
     # Neither the source apps nor the Backups catalogue are needed from here.
     restic(kit, "check", "--read-data")
     print("Recovering encrypted catalogue settings independently", file=sys.stderr, flush=True)
-    prove_catalog(kit)
+    prove_catalog(kit, catalog_proof)
     evidence = {
         "backups": ENV["BACKUPS_IMAGE"],
         "catalogue": "restored",
+        "catalogueAccess": [
+            "offline recovery kit",
+            "reviewed administrator",
+            "unassigned subject refused",
+            "session revocation",
+        ],
         "restic": restic(kit, "version").decode().strip(),
     }
     for app in APPS:
