@@ -379,7 +379,15 @@ next time; start it by hand with **Back up now**.
 The `updater` service ([meldgrove/updater](https://github.com/meldgrove/updater))
 checks for new releases.
 
-Keep automatic updates on **Stable**. On older installations, switch
+Only **Stable** supports automatic installation. With a compatible updater
+and a refreshed host setup, administrators can confirm a single **Unstable**
+release candidate or the checked build of the current **main** commit.
+Both may contain untested features. The confirmation pins the version
+and image digest. Neither changes automatic updates. An unavailable build
+or unsupported host cannot be selected. Keep automation off if required.
+Never downgrade a migrated database.
+
+On older installations, switch
 Preview to Stable and disable external hooks that follow development
 images. The old `preview` tag stays frozen. Before changing versions,
 check the upgrade steps and database compatibility. Do not downgrade
@@ -418,7 +426,7 @@ installation; `sh updater-setup.sh remove` switches it off.
 
 ### Protect the update service
 
-The updater's API installs versions and switches the channel. With
+The updater’s API installs versions and selects Stable. With
 `UPDATER_TOKEN` set in `.env`, `compose.yaml` gives the same token to the
 app and to the updater, and the updater takes only requests that carry it.
 Without it, everything works as before, but anything on the app's Compose
