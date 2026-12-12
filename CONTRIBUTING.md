@@ -15,15 +15,20 @@ rclone).
 docker compose -f compose.dev.yaml up -d
 cp .env.example .env.local
 npm ci
+npm run db:migrate
+npm run cli -- staff plan < dev/staff.json
+# On a fresh database replace HASH with the reviewed plan's review value.
+npm run cli -- staff apply --review HASH < dev/staff.json
 npm run dev
 ```
 
 - Web app: http://localhost:5173 (Vite, passes `/api` and `/-` to the server)
 - Server: http://localhost:3000
 - Keycloak: http://localhost:8114 (admin / admin), realm `backups`. Test
-  users (password `backups-dev`): `ada@example.org` (admin by
-  `ADMIN_EMAILS`), `grace@example.org` (admin by the group
-  `/backup-admins`), `rita@example.org` (no admin: refused).
+  users share the password `backups-dev`. Only `grace@example.org` has an
+  assignment and the required `/backup-admins` group. Sign-in fails for
+  `ada@example.org` and `rita@example.org`. For an existing installation
+  [review the actual subjects and app IDs](docs/configuration.md#sign-in-and-admins).
 - S3 storage (RustFS): endpoint http://localhost:9114, console
   http://localhost:9115, key `backups` / `backups-dev-secret`, bucket
   `backups` with Object Lock and lifecycle rules.

@@ -27,10 +27,13 @@ variable is described in [Configuration](configuration.md).
    such as `0.1`, see [Automatic updates](#automatic-updates)), `APP_URL`
    (the domain), `DATABASE_URL` (the database's internal URL), a new
    `AUTH_SECRET` and a new `ENCRYPTION_KEY` (each `openssl rand -base64 32`),
-   the `OIDC_*` values, the admins in `ADMIN_EMAILS` or `ADMIN_GROUPS`,
+   the `OIDC_*` values, `ADMIN_GROUPS` for group mode,
    `TZ`, and `UPDATER_TOKEN` (`openssl rand -hex 32`; recommended, see
    [Protect the update service](#protect-the-update-service)).
-6. **Deploy**, open `APP_URL`, sign in, and set up the target
+6. **Deploy**, then [review the administrators](configuration.md#sign-in-and-admins)
+   in the `web` terminal. Run `cli staff status`, then `cli staff plan`
+   and `cli staff apply --review HASH`. Paste the mapping and press Ctrl-D
+   for each of the last two commands. Open `APP_URL`, sign in and set up the target
    ([The bucket](deployment.md#the-bucket)), the alerts and the
    [sources](sources.md), or set them in the terminal
    ([below](#settings-from-the-command-line)).

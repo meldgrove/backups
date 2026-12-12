@@ -113,10 +113,13 @@ while there is no problem and the repository is ready.
 
 ## Access
 
-Only admins sign in (Better Auth, generic OpenID Connect; `auth/sign-in.ts`
-checks `ADMIN_EMAILS` and `ADMIN_GROUPS` at every sign-in and keeps none of
-the provider's tokens). Every `/api/v1` route requires an admin; changes need
-the app's own `Origin`. Changes and downloads are in the audit log.
+Only assigned administrators sign in through OpenID Connect. Better Auth
+verifies the ID token. `auth/sign-in.ts` checks the issuer, subject, age
+and group policy against the [reviewed mapping](configuration.md#sign-in-and-admins).
+The callback and session belong to one mapping revision. Changes through
+`cli staff` revoke the old revision. Provider tokens are never saved.
+Every `/api/v1` route requires an admin. Changes need the app's own
+`Origin`. Changes and downloads are in the audit log.
 
 ## The operator command
 

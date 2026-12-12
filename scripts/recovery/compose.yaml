@@ -116,7 +116,6 @@ services:
       <<: *runtime
       APP_URL: http://backups:3000
       DATABASE_URL: postgres://app:${DB_PASSWORD}@catalog:5432/app
-      ADMIN_EMAILS: alex@example.org
       AUTH_SECRET: ${BACKUPS_AUTH}
       ENCRYPTION_KEY: ${BACKUPS_KEY}
       AGENT_PART_MB: "1"

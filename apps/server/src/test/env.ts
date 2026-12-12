@@ -16,6 +16,5 @@ process.env.LOG_LEVEL = "silent";
 process.env.OIDC_ISSUER ??= "http://localhost:8114/realms/backups";
 process.env.OIDC_CLIENT_ID ??= "backups";
 process.env.OIDC_CLIENT_SECRET ??= "test-client-secret";
-process.env.ADMIN_EMAILS ??= "root@example.org";
 process.env.DATA_DIR ??= path.join(os.tmpdir(), `backups-test-${process.pid}`);
 process.env.ENCRYPTION_KEY ??= Buffer.alloc(32, 7).toString("base64");

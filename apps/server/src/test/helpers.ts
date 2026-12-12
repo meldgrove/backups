@@ -6,7 +6,7 @@ import { createApp } from "../http/app";
 /** Empties every table between tests. */
 export async function resetDatabase() {
   await getDb().execute(sql`
-    truncate table runs, sources, settings, audit_log, sessions, accounts, verifications, auth_rate_limits, users
+    truncate table staff_revisions, runs, sources, settings, audit_log, sessions, accounts, verifications, auth_rate_limits, users
       restart identity cascade
   `);
 }
@@ -21,7 +21,7 @@ export async function createUser(options: { email?: string; name?: string; isAdm
       email,
       name: options.name ?? email.split("@")[0]!,
       isAdmin,
-      adminSource: isAdmin ? "email" : null,
+      adminSource: isAdmin ? "local" : null,
     })
     .returning();
   return user!;

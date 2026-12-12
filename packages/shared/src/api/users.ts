@@ -3,7 +3,7 @@ import { idSchema, pageQuerySchema } from "./common";
 
 /**
  * The signed-in person. Only admins sign in: backups hold every source's
- * data, so the app has no other role (ADMIN_EMAILS, ADMIN_GROUPS).
+ * data, so the app has no other role.
  */
 export const meSchema = z.object({
   id: idSchema,

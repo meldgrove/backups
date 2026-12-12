@@ -29,9 +29,9 @@ as Hetzner Object Storage.
   downloads as a tar or zip file.
 - **Alerts** by email when a backup fails or is overdue, and a heartbeat URL
   for an outside monitor, which raises the alarm when the app itself stops.
-- **Admins only:** sign-in with any OpenID Connect provider, for the
-  addresses in `ADMIN_EMAILS` or the groups in `ADMIN_GROUPS`. An audit log
-  records every change and download.
+- **Admins only:** OpenID Connect sign-in requires a
+  [reviewed assignment](docs/configuration.md#sign-in-and-admins).
+  An audit log records every change and download.
 - **Settings from the command line:** `cli settings` sets the target, the
   sources and the alerts on the server, without a browser, with the same
   checks as the pages.
@@ -54,16 +54,10 @@ Hono server, React web app, PostgreSQL, restic, rclone, one Docker image.
 
 ## Quick start (development)
 
-```sh
-docker compose -f compose.dev.yaml up -d   # PostgreSQL 18, Keycloak, S3 storage, Mailpit
-cp .env.example .env.local
-npm ci
-npm run dev
-```
-
-The development server needs `restic` on the `PATH` (and `rclone` for Google
-Drive and S3 buckets). Open http://localhost:5173 and sign in as
-`ada@example.org` (password `backups-dev`). Set the target under
+Follow the [development setup](CONTRIBUTING.md#development-setup) to
+start the services, migrate the database and review the staff mapping.
+Sign in as `grace@example.org` after applying the reviewed mapping.
+Set the target under
 **Settings → Target** with the values in `.env.example`, create the
 repository, then add a source.
 
