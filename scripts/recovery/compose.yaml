@@ -1,0 +1,175 @@
+# The runner supplies all image references and ephemeral keys. No host ports.
+x-db: &db
+  image: postgres:18
+  environment:
+    POSTGRES_USER: app
+    POSTGRES_PASSWORD: ${DB_PASSWORD}
+    POSTGRES_DB: app
+  healthcheck:
+    test: ["CMD", "pg_isready", "-U", "app"]
+    interval: 1s
+    timeout: 3s
+    retries: 45
+
+x-runtime: &runtime
+  OIDC_ISSUER: http://probe:8080
+  OIDC_CLIENT_ID: recovery
+  OIDC_CLIENT_SECRET: ${OIDC_SECRET}
+  UPDATER_URL: ""
+  LOG_LEVEL: error
+  APP_ROLE: web
+  NODE_ENV: production
+
+x-web: &web
+  command: ["web"]
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/-/readyz').then(r=>process.exit(r.ok?0:1))"]
+    interval: 1s
+    timeout: 5s
+    retries: 45
+
+x-hub: &hub
+  <<: *runtime
+  AUTH_SECRET: ${HUB_AUTH}
+  ENCRYPTION_KEY: ${HUB_KEY}
+  DIRECTORY: oidc
+  FILES_DIR: /data/files
+
+x-crm: &crm
+  <<: *runtime
+  AUTH_SECRET: ${CRM_AUTH}
+  ENCRYPTION_KEY: ${CRM_KEY}
+  OIDC_AUTO_CREATE_USERS: "true"
+
+x-agent: &agent
+  image: ${AGENT_IMAGE}
+  user: "1000:1000"
+  networks: [source, storage]
+  read_only: true
+  tmpfs: [/tmp]
+
+services:
+  hub-db:
+    <<: *db
+    image: pgvector/pgvector:pg18
+    networks: [source]
+  crm-db:
+    <<: *db
+    networks: [source]
+  catalog:
+    <<: *db
+    networks: [storage]
+  catalog-new:
+    <<: *db
+    networks: [storage]
+  hub-new-db:
+    <<: *db
+    image: pgvector/pgvector:pg18
+    networks: [hub-clean]
+  crm-new-db:
+    <<: *db
+    networks: [crm-clean]
+  hub:
+    <<: *web
+    image: ${HUB_IMAGE}
+    networks: [source]
+    environment:
+      <<: *hub
+      APP_URL: http://hub:3000
+      DATABASE_URL: postgres://app:${DB_PASSWORD}@hub-db:5432/app
+    volumes: [files:/data/files]
+  crm:
+    <<: *web
+    image: ${CRM_IMAGE}
+    networks: [source]
+    environment:
+      <<: *crm
+      APP_URL: http://crm:3000
+      DATABASE_URL: postgres://app:${DB_PASSWORD}@crm-db:5432/app
+  hub-new:
+    <<: *web
+    image: ${HUB_IMAGE}
+    networks: [hub-clean]
+    environment:
+      <<: *hub
+      APP_URL: http://hub-new:3000
+      DATABASE_URL: postgres://app:${DB_PASSWORD}@hub-new-db:5432/app
+    volumes: [restored:/data/files]
+  crm-new:
+    <<: *web
+    image: ${CRM_IMAGE}
+    networks: [crm-clean]
+    environment:
+      <<: *crm
+      APP_URL: http://crm-new:3000
+      DATABASE_URL: postgres://app:${DB_PASSWORD}@crm-new-db:5432/app
+  probe:
+    image: node:26.13.1-bookworm-slim
+    networks: [source, hub-clean, crm-clean]
+    command: ["sleep", "infinity"]
+    volumes: ["./probe.mjs:/probe.mjs:ro"]
+  backups:
+    <<: *web
+    image: ${BACKUPS_IMAGE}
+    networks: [storage]
+    environment:
+      <<: *runtime
+      APP_URL: http://backups:3000
+      DATABASE_URL: postgres://app:${DB_PASSWORD}@catalog:5432/app
+      ADMIN_EMAILS: alex@example.org
+      AUTH_SECRET: ${BACKUPS_AUTH}
+      ENCRYPTION_KEY: ${BACKUPS_KEY}
+      AGENT_PART_MB: "1"
+      AGENT_POLL_SECONDS: "5"
+  hub-agent:
+    <<: *agent
+    environment:
+      APP_NAME: hub
+      APP_IMAGE: ${HUB_IMAGE}
+      APP_SECRETS: AUTH_SECRET,ENCRYPTION_KEY,OIDC_CLIENT_SECRET
+      BACKUP_URL: http://backups:3000
+      BACKUP_TOKEN: ${HUB_TOKEN:-}
+      DATABASE_URL: postgres://agent:${HUB_READER}@hub-db:5432/app
+    volumes: [files:/data/files:ro]
+  crm-agent:
+    <<: *agent
+    environment:
+      APP_NAME: crm
+      APP_IMAGE: ${CRM_IMAGE}
+      APP_SECRETS: AUTH_SECRET,ENCRYPTION_KEY
+      BACKUP_URL: http://backups:3000
+      BACKUP_TOKEN: ${CRM_TOKEN:-}
+      DATABASE_URL: postgres://agent:${CRM_READER}@crm-db:5432/app
+  s3:
+    image: rustfs/rustfs:1.0.5
+    command: ["/data"]
+    networks: [storage]
+    environment:
+      RUSTFS_ACCESS_KEY: storage
+      RUSTFS_SECRET_KEY: ${S3_SECRET}
+    volumes: [bucket:/data]
+  create-bucket:
+    image: amazon/aws-cli:2.40.2
+    networks: [storage]
+    environment:
+      AWS_ACCESS_KEY_ID: storage
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET}
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://s3:9000
+      AWS_EC2_METADATA_DISABLED: "true"
+    command: ["s3api", "create-bucket", "--bucket", "recovery"]
+  reader:
+    image: ${BACKUPS_IMAGE}
+    networks: [storage]
+    entrypoint: ["sleep", "infinity"]
+
+volumes:
+  files:
+  restored:
+  bucket:
+
+networks:
+  source: { internal: true }
+  storage: { internal: true }
+  hub-clean: { internal: true }
+  crm-clean: { internal: true }

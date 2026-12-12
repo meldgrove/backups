@@ -47,6 +47,7 @@ Hono server, React web app, PostgreSQL, restic, rclone, one Docker image.
 - [Sources](docs/sources.md): connecting Meldgrove apps, Google Drive,
   Personio and S3 buckets.
 - [Restore](docs/restore.md): getting data back, with or without the app.
+- [Hub and CRM recovery drill](docs/recovery-drill.md) and operator checklist.
 - [Configuration](docs/configuration.md): every environment variable.
 - [Architecture](docs/architecture.md): how it works inside.
 - [Contributing](CONTRIBUTING.md): development setup, checks, releases.

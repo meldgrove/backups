@@ -36,51 +36,67 @@ The kit lists which tag belongs to which source.
 
 ## A Meldgrove app
 
-On the app's server, in its folder (e.g. `/srv/handbook`):
+Restore into a **new, isolated installation**. Use a separate project, an
+empty database and fresh volumes. Keep the original installation intact.
+Block outgoing mail, webhooks, workers, scheduled updates and network access
+to other services. For Hub and CRM, follow the
+[operator checklist](recovery-drill.md#operator-checklist-for-an-installation).
 
-1. **Get the archive** of the snapshot (from the app, or with restic):
+1. **Get the archive** from the app or with restic. Check the source,
+   timestamp and snapshot ID before extracting it in a private directory.
+   Use only a trusted snapshot. Inspect the entries for unexpected paths,
+   links or files. Set `SNAPSHOT` to the verified ID.
 
    ```sh
-   restic dump <snapshot> /backup.tar > backup.tar
+   umask 077
+   restic dump "${SNAPSHOT:?Set the snapshot ID}" /backup.tar > backup.tar
+   tar -tf backup.tar
    mkdir restore && tar -xf backup.tar -C restore
-   cat restore/manifest.json     # the app, its image (version), the volumes
+   cat restore/manifest.json
    ```
 
-2. **Stop the app** but keep its database running:
-   `docker compose stop web worker` (the services that write).
-3. **Database:** restore the dump into the app's database, replacing what
-   is there:
+2. **Prepare the database** with the correct PostgreSQL version and
+   extensions. Use the same app version as the snapshot. Confirm the
+   destination and restore as its owner. The examples skip grants to
+   roles from the original server. Review and reapply the necessary
+   database permissions before granting access. For a fresh PostgreSQL
+   container from `compose.postgres.yaml`, with only the database running,
+   set `RESTORE_USER` and `RESTORE_DB` to the new owner and database.
 
    ```sh
-   docker compose cp restore/db.dump postgres:/tmp/db.dump   # with compose.postgres.yaml
-   docker compose exec postgres pg_restore --clean --if-exists --no-owner \
-     --username <user> --dbname <database> /tmp/db.dump
+   docker compose exec -T postgres pg_restore --exit-on-error --no-owner \
+     --no-privileges --username "${RESTORE_USER:?Set the new owner}" \
+     --dbname "${RESTORE_DB:?Set the new database}" < restore/db.dump
    ```
 
-   With a database elsewhere, run this from a computer that reaches it, with
-   `pg_restore` of the same or a newer major version:
+   With a database elsewhere, use a protected PostgreSQL service definition
+   for the new database and a matching or newer `pg_restore`.
 
    ```sh
-   pg_restore --clean --if-exists --no-owner --dbname "$DATABASE_URL" restore/db.dump
+   pg_restore --exit-on-error --no-owner --no-privileges --dbname=service=restore restore/db.dump
    ```
 
-4. **Files:** copy each volume's folder back into its volume, e.g. for
-   Handbook's `files`:
+3. **Restore files** into each empty volume with the app's user and group.
+   For Hub's `files`, set `RESTORE_FILES` to the new project's volume.
+   The following example refuses to write into a nonempty volume.
+   Use a trusted local copy of the utility image.
 
    ```sh
-   docker run --rm -v handbook_files:/target -v "$PWD/restore/volumes/files:/source:ro" alpine \
-     sh -c 'rm -rf /target/* && cp -a /source/. /target/'
+   docker run --rm --pull=never --network none \
+     -v "${RESTORE_FILES:?Set the new files volume}:/target" \
+     -v "$PWD/restore/volumes/files:/source:ro" alpine \
+     sh -ec 'test -z "$(ls -A /target)" && cp -a /source/. /target/ && chown -R 1000:1000 /target'
    ```
 
-   The volume's name is `<project>_<volume>`; `docker volume ls` lists them.
-
-5. **Keys:** the app's `.env` needs the settings that the source page and
-   the recovery kit name (such as `ENCRYPTION_KEY`), with their values from
-   the copy of the app's `.env` kept apart. The backups do not hold them.
-6. **Start** the app with the version in the manifest's `image` (or newer):
-   `docker compose up -d`. Migrations bring an older database up to date.
-7. **The app's own steps:** then follow the app's deployment guide. Some
-   apps, such as Reimbursements, require more steps after a restore.
+4. **Recover keys** from the separate protected copy of the installation's
+   settings. The manifest and recovery kit list names such as
+   `ENCRYPTION_KEY`. The app backup does not contain their values.
+5. **Verify the web process** with a local test identity provider. Compare
+   row counts, owners and file hashes. Verify decryption and denied access.
+   Invalidate stale sessions and reconcile revocations, queued work and
+   pending deliveries before connecting external services. Follow the
+   app's deployment guide for any other steps and for cutover. Remove
+   temporary dumps and credentials after verification.
 
 ## Google Drive
 
@@ -116,10 +132,13 @@ a whole export: take the records you need from the files.
 
 ## This app (Meldgrove Backups)
 
+Prepare an empty, isolated destination as above. Point the PostgreSQL
+service named `restore` at that destination before running these commands.
+
 ```sh
 restic snapshots --tag source:self
-restic dump <snapshot> /backups.dump > backups.dump
-pg_restore --clean --if-exists --no-owner --dbname "$DATABASE_URL" backups.dump
+restic dump "${CATALOG_SNAPSHOT:?Set the catalogue snapshot ID}" /backups.dump > backups.dump
+pg_restore --exit-on-error --no-owner --no-privileges --dbname=service=restore backups.dump
 ```
 
 Start the app with the same `ENCRYPTION_KEY` as before: it opens the stored
@@ -129,6 +148,9 @@ repository: under **Settings → Target**, enter the bucket, then
 kit, and add the sources again.
 
 ## Test restores
+
+Run the [Hub and CRM recovery drill](recovery-drill.md) to test separate
+restores with synthetic records, uploaded files and independently held keys.
 
 A backup is only as good as its last restore. Restore one snapshot of each
 source to another place now and then (for example each quarter), and write
